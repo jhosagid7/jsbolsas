@@ -106,7 +106,7 @@ class CloudSyncService
                 ->post("{$this->cloudUrl}/api/cloud-sync/handshake", [
                     'node_role'   => $this->nodeRole,
                     'timestamp'   => now()->utc()->toIso8601String(),
-                    'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.4',
+                    'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.5',
                 ]);
 
             $latency = round((microtime(true) - $start) * 1000, 1);
@@ -532,7 +532,7 @@ class CloudSyncService
         $hasAudits = !empty($payload['audits']) && is_array($payload['audits']);
         $hasCostSettings = !empty($payload['cost_settings']) && is_array($payload['cost_settings']);
 
-        $needsDeletions = $hasDeletions || $hasProducts || $hasShifts || $hasProductions;
+        $needsDeletions = $hasDeletions || $hasProducts || $hasShifts || $hasProductions || $hasTransfers;
         $hasDeletionsTable = $needsDeletions && Schema::hasTable('cloud_sync_deletions');
 
         $needsUsers = $hasUsers || $hasShifts || $hasProductions || $hasTransfers || $hasAudits;
@@ -1195,6 +1195,9 @@ class CloudSyncService
                 foreach ($payload['transfers'] as $trData) {
                     if (empty($trData['sync_id'])) continue;
                     $syncId = (string) $trData['sync_id'];
+                    if (isset($deletedNonProductSyncIds[$syncId])) {
+                        continue;
+                    }
                     $trMat = $rawMaterialsByCode[$trData['raw_material_code'] ?? ''] ?? null;
                     if (!$trMat) continue;
 

@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Str;
 
 class RawMaterialTransfer extends Model
 {
@@ -13,6 +14,7 @@ class RawMaterialTransfer extends Model
     protected $table = 'raw_material_transfers';
 
     protected $fillable = [
+        'sync_id',
         'raw_material_id',
         'from_warehouse',
         'to_warehouse',
@@ -23,6 +25,17 @@ class RawMaterialTransfer extends Model
         'transferred_at',
         'notes',
     ];
+
+    protected static function boot()
+    {
+        parent::boot();
+
+        static::creating(function (RawMaterialTransfer $transfer) {
+            if (empty($transfer->sync_id)) {
+                $transfer->sync_id = 'TRANS-' . (string) Str::uuid();
+            }
+        });
+    }
 
     protected $casts = [
         'sacos_transferred' => 'decimal:2',

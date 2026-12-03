@@ -2,6 +2,14 @@
 
 Todos los cambios notables de este proyecto se documentarán en este archivo.
 
+## [2.3.5] - 2026-12-03
+
+### Fixed
+- **Corrección crítica de clonación masiva en `raw_material_transfers`**:
+  - Agregado `'sync_id'` a `$fillable` y autogeneración `'TRANS-' . Str::uuid()` en `boot()` de `App\Models\RawMaterialTransfer` para impedir que `updateOrCreate` insertara traslados con `sync_id = NULL`.
+  - Agregada migración idempotente `2026_12_03_000002_deduplicate_raw_material_transfers_and_fix_sync_id` que limpia automáticamente registros clonados en SQL directo (tanto en VPS como en PC local vía "Git Update") conservando el traslado original único con un `sync_id` determinista `'TRANS-' . substr(md5(...), 0, 24)`.
+  - `CloudSyncService::importDeltas()` respeta tombstones también en traslados de materia prima y omite escrituras redundantes.
+
 ## [2.3.4] - 2026-12-03
 
 ### Fixed

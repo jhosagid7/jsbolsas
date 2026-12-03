@@ -13,6 +13,7 @@ use App\Models\FormulaVersion;
 use App\Models\FormulaVersionItem;
 use App\Models\ProductionFormula;
 use App\Models\RawMaterial;
+use App\Models\RawMaterialTransfer;
 use App\Models\User;
 use App\Services\CloudSyncService;
 use App\Services\UpdateService;
@@ -1041,5 +1042,139 @@ class ProductSyncRedesignTest extends TestCase
 
         $this->assertSame(0, $secondImported);
         $this->assertLessThanOrEqual(25, count($queries), 'Expected preloaded O(1) maps with <= 25 queries, executed ' . count($queries));
+    }
+
+    public function test_raw_material_transfer_persists_sync_id_and_importing_three_times_creates_zero_duplicates(): void
+    {
+        $rm = RawMaterial::create([
+            'code'        => 'RM-TR-01',
+            'name'        => 'Resina Transfer Test',
+            'base_price'  => 1.2,
+            'final_price' => 1.46,
+            'is_active'   => true,
+        ]);
+        $user = User::factory()->create(['email' => 'tr.op@bolsas.test', 'role' => 'operator']);
+
+        // 1. Direct create without sync_id must autogenerate TRANS-...
+        $autoCreated = RawMaterialTransfer::create([
+            'raw_material_id'   => $rm->id,
+            'from_warehouse'    => 'principal',
+            'to_warehouse'      => 'planta',
+            'sacos_transferred' => 2.0,
+            'weight_kg'         => 50.0,
+            'transferred_by'    => $user->id,
+            'transferred_at'    => now()->subMinutes(10),
+        ]);
+        $this->assertNotEmpty($autoCreated->sync_id);
+        $this->assertStringStartsWith('TRANS-', $autoCreated->sync_id);
+
+        // 2. updateOrCreate with explicit sync_id must persist sync_id
+        RawMaterialTransfer::updateOrCreate(
+            ['sync_id' => 'TRANS-EXPLICIT-01'],
+            [
+                'raw_material_id'   => $rm->id,
+                'from_warehouse'    => 'principal',
+                'to_warehouse'      => 'planta',
+                'sacos_transferred' => 1.0,
+                'weight_kg'         => 25.0,
+                'transferred_by'    => $user->id,
+                'transferred_at'    => now()->subMinutes(5),
+                'notes'             => 'Explicito',
+            ]
+        );
+        $this->assertDatabaseHas('raw_material_transfers', ['sync_id' => 'TRANS-EXPLICIT-01']);
+
+        // 3. Importing the exact same transfer payload 3 consecutive times creates 0 duplicates and skips unchanged writes
+        $service = app(CloudSyncService::class);
+        $payload = [
+            'transfers' => [[
+                'sync_id'              => 'TRANS-IMPORT-99',
+                'raw_material_code'    => 'RM-TR-01',
+                'from_warehouse'       => 'principal',
+                'to_warehouse'         => 'planta',
+                'sacos_transferred'    => 3.0,
+                'weight_kg'            => 75.0,
+                'transferred_by_email' => 'tr.op@bolsas.test',
+                'transferred_at'       => now()->subMinutes(2)->utc()->startOfSecond()->toIso8601String(),
+                'notes'                => 'Sincronizado una sola vez',
+            ]],
+        ];
+
+        $this->assertSame(1, $service->importDeltas($payload));
+        $this->assertSame(0, $service->importDeltas($payload));
+        $this->assertSame(0, $service->importDeltas($payload));
+        $this->assertSame(1, RawMaterialTransfer::where('sync_id', 'TRANS-IMPORT-99')->count());
+        $this->assertSame(3, RawMaterialTransfer::count());
+    }
+
+    public function test_deduplicate_raw_material_transfers_migration_removes_clones_and_assigns_deterministic_sync_id(): void
+    {
+        $rm = RawMaterial::create([
+            'code'        => 'RM-DEDUP-01',
+            'name'        => 'Resina Deduplicacion',
+            'base_price'  => 1.1,
+            'final_price' => 1.36,
+            'is_active'   => true,
+        ]);
+
+        $tsA = '2026-10-19 22:40:03';
+        $tsB = '2026-10-20 10:15:00';
+
+        // 6 identical clones of transfer A (with null sync_id)
+        $minIdA = null;
+        for ($i = 0; $i < 6; $i++) {
+            $id = DB::table('raw_material_transfers')->insertGetId([
+                'sync_id'           => null,
+                'raw_material_id'   => $rm->id,
+                'from_warehouse'    => 'principal',
+                'to_warehouse'      => 'planta',
+                'sacos_transferred' => 1.00,
+                'weight_kg'         => 25.0000,
+                'transferred_at'    => $tsA,
+                'notes'             => null,
+                'created_at'        => now(),
+                'updated_at'        => now(),
+            ]);
+            $minIdA ??= $id;
+        }
+
+        // 4 identical clones of transfer B (with null sync_id & notes)
+        $minIdB = null;
+        for ($i = 0; $i < 4; $i++) {
+            $id = DB::table('raw_material_transfers')->insertGetId([
+                'sync_id'           => null,
+                'raw_material_id'   => $rm->id,
+                'from_warehouse'    => 'principal',
+                'to_warehouse'      => 'planta',
+                'sacos_transferred' => 2.00,
+                'weight_kg'         => 50.0000,
+                'transferred_at'    => $tsB,
+                'notes'             => 'Lote B',
+                'created_at'        => now(),
+                'updated_at'        => now(),
+            ]);
+            $minIdB ??= $id;
+        }
+
+        $this->assertSame(10, RawMaterialTransfer::count());
+
+        $migration = require database_path('migrations/2026_12_03_000002_deduplicate_raw_material_transfers_and_fix_sync_id.php');
+        $migration->up();
+
+        $this->assertSame(2, RawMaterialTransfer::count());
+        $keptIds = RawMaterialTransfer::orderBy('id')->pluck('id')->all();
+        $this->assertSame([$minIdA, $minIdB], $keptIds);
+
+        $expectedSyncA = 'TRANS-' . substr(md5("{$rm->id}|principal|planta|1.00|25.0000|{$tsA}|"), 0, 24);
+        $expectedSyncB = 'TRANS-' . substr(md5("{$rm->id}|principal|planta|2.00|50.0000|{$tsB}|Lote B"), 0, 24);
+
+        $this->assertSame($expectedSyncA, RawMaterialTransfer::find($minIdA)->sync_id);
+        $this->assertSame($expectedSyncB, RawMaterialTransfer::find($minIdB)->sync_id);
+
+        // Idempotent second run keeps identical state
+        $migration->up();
+        $this->assertSame(2, RawMaterialTransfer::count());
+        $this->assertSame($expectedSyncA, RawMaterialTransfer::find($minIdA)->sync_id);
+        $this->assertSame($expectedSyncB, RawMaterialTransfer::find($minIdB)->sync_id);
     }
 }
