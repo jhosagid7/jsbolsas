@@ -9,6 +9,7 @@ use App\Models\BagMachineIncident;
 use App\Models\BagProduct;
 use App\Models\BagProduction;
 use App\Models\BagShift;
+use App\Models\CloudSyncDeletion;
 use App\Models\FormulaVersion;
 use App\Models\ProductionFormula;
 use App\Models\RawMaterial;
@@ -25,6 +26,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use App\Services\CloudSyncService;
 use App\Services\DatabaseBackupService;
@@ -939,6 +941,7 @@ class BagFactoryWebController extends Controller
         }
 
         $product = BagProduct::findOrFail($id);
+        $oldSku = strtoupper(trim((string) $product->sku));
 
         $request->validate([
             'name'                   => 'required|string|max:255',
@@ -992,6 +995,8 @@ class BagFactoryWebController extends Controller
             ->each(function ($prod) {
                 $prod->recalculateLaborAndQuality();
             });
+
+        $this->handleManualProductSkuRename($product, $oldSku);
 
         $this->triggerInstantProductSync($product->fresh());
 
@@ -1158,6 +1163,7 @@ class BagFactoryWebController extends Controller
     public function productsUpdate(Request $request, $id)
     {
         $product = BagProduct::findOrFail($id);
+        $oldSku = strtoupper(trim((string) $product->sku));
 
         $request->validate([
             'name'                 => 'required|string|max:255',
@@ -1183,6 +1189,8 @@ class BagFactoryWebController extends Controller
         }
 
         $product->update($updatePayload);
+
+        $this->handleManualProductSkuRename($product, $oldSku);
 
         $this->triggerInstantProductSync($product->fresh());
 
@@ -3638,6 +3646,32 @@ class BagFactoryWebController extends Controller
             app(CloudSyncService::class)->pushSingleProduct($product);
         } catch (\Throwable $e) {
             Log::warning('Sincronización instantánea de producto falló (quedará para auto-sync): ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Si se renombra manualmente el SKU de un producto no enlazado al POS,
+     * registra tombstone del SKU antiguo y lo propaga para evitar huérfanos en el otro nodo.
+     */
+    protected function handleManualProductSkuRename(BagProduct $product, string $oldSku): void
+    {
+        $normalizedOldSku = strtoupper(trim($oldSku));
+        $normalizedNewSku = strtoupper(trim((string) $product->sku));
+
+        if (
+            $normalizedOldSku !== ''
+            && $normalizedOldSku !== $normalizedNewSku
+            && empty($product->pos_product_id)
+            && Schema::hasTable('cloud_sync_deletions')
+        ) {
+            $tombstone = CloudSyncDeletion::firstOrNew([
+                'entity_type' => 'product',
+                'sync_id'     => $normalizedOldSku,
+            ]);
+            $tombstone->updated_at = now();
+            $tombstone->save();
+
+            $this->triggerInstantProductDeletionSync($normalizedOldSku);
         }
     }
 

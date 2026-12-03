@@ -2,6 +2,15 @@
 
 Todos los cambios notables de este proyecto se documentarán en este archivo.
 
+## [2.3.6] - 2026-12-03
+
+### Fixed
+- **Corrección de duplicación al cambiar SKU de productos sincronizados con `jspos-sales` (`pos_product_id`)**:
+  - `CloudSyncService::importDeltas()` ahora precarga `$productsByPosId` además de `$productsBySku`; cuando llega un cambio de SKU para un `pos_product_id` existente (ej. `POS-707` → `B04BH3474C15`), renombra `sku` sobre el mismo registro sin crear duplicados.
+  - `productAttributesChanged()` incluye `sku` en la comparación (normalizado en mayúsculas).
+  - `BagFactoryWebController::productsUpdate()` y `productsTechnicalUpdate()` registran tombstone y envían push instantáneo de borrado del SKU anterior al renombrar manualmente productos sin `pos_product_id`.
+  - Nueva migración idempotente `2026_12_03_000003_deduplicate_bag_products_by_pos_product_id` que fusiona referencias (`bag_productions.product_id`, `bag_machine_incidents.product_id`) y elimina registros temporales duplicados `POS-{id}` sin generar tombstones falsos.
+
 ## [2.3.5] - 2026-12-03
 
 ### Fixed

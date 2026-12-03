@@ -106,7 +106,7 @@ class CloudSyncService
                 ->post("{$this->cloudUrl}/api/cloud-sync/handshake", [
                     'node_role'   => $this->nodeRole,
                     'timestamp'   => now()->utc()->toIso8601String(),
-                    'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.5',
+                    'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.6',
                 ]);
 
             $latency = round((microtime(true) - $start) * 1000, 1);
@@ -620,6 +620,7 @@ class CloudSyncService
             }
 
             $productsBySku = [];
+            $productsByPosId = [];
             if ($needsProducts) {
                 $this->importProductIdsBySku = [];
                 $this->importFallbackProductId = null;
@@ -628,6 +629,18 @@ class CloudSyncService
                     if ($uSku !== '') {
                         $productsBySku[$uSku] = $p;
                         $this->importProductIdsBySku[$uSku] = (int) $p->id;
+                    }
+                    $posId = $p->pos_product_id !== null ? (int) $p->pos_product_id : 0;
+                    if ($posId > 0) {
+                        if (!isset($productsByPosId[$posId])) {
+                            $productsByPosId[$posId] = $p;
+                        } else {
+                            $cachedIsTemp = preg_match('/^POS-\d+$/i', (string) $productsByPosId[$posId]->sku) === 1;
+                            $currentIsTemp = preg_match('/^POS-\d+$/i', $uSku) === 1;
+                            if ($cachedIsTemp && !$currentIsTemp) {
+                                $productsByPosId[$posId] = $p;
+                            }
+                        }
                     }
                     if ($this->importFallbackProductId === null) {
                         $this->importFallbackProductId = (int) $p->id;
@@ -684,11 +697,17 @@ class CloudSyncService
                                 BagProduct::$suppressSyncTombstone = true;
                                 try {
                                     $deletedId = (int) $existingProd->id;
+                                    $deletedPosId = ($existingProd->pos_product_id !== null && (int) $existingProd->pos_product_id > 0)
+                                        ? (int) $existingProd->pos_product_id
+                                        : null;
                                     $existingProd->delete();
                                 } finally {
                                     BagProduct::$suppressSyncTombstone = false;
                                 }
                                 unset($productsBySku[$sku], $this->importProductIdsBySku[$sku]);
+                                if ($deletedPosId !== null && isset($productsByPosId[$deletedPosId]) && (int) $productsByPosId[$deletedPosId]->id === $deletedId) {
+                                    unset($productsByPosId[$deletedPosId]);
+                                }
                                 if ($this->importFallbackProductId === $deletedId) {
                                     $this->importFallbackProductId = !empty($this->importProductIdsBySku)
                                         ? reset($this->importProductIdsBySku)
@@ -992,13 +1011,16 @@ class CloudSyncService
                 }
             }
 
-            // 4. Catálogo de Productos (Ficha técnica completa + LWW + Anti-ping-pong + Tombstone)
+            // 4. Catálogo de Productos (Ficha técnica completa + match por pos_product_id + LWW + Anti-ping-pong + Tombstone)
             if ($hasProducts) {
                 foreach ($payload['products'] as $prodData) {
                     $sku = strtoupper(trim((string) ($prodData['sku'] ?? '')));
                     if ($sku === '') continue;
 
                     $incomingUtc = !empty($prodData['updated_at']) ? $this->parseUtc($prodData['updated_at']) : null;
+                    $incomingPosId = (array_key_exists('pos_product_id', $prodData) && $prodData['pos_product_id'] !== null && $prodData['pos_product_id'] !== '' && (int) $prodData['pos_product_id'] > 0)
+                        ? (int) $prodData['pos_product_id']
+                        : null;
 
                     if ($hasDeletionsTable && isset($productTombstonesBySku[$sku])) {
                         $tombstone = $productTombstonesBySku[$sku];
@@ -1011,6 +1033,9 @@ class CloudSyncService
                     }
 
                     $existing = $productsBySku[$sku] ?? null;
+                    if (!$existing && $incomingPosId !== null && isset($productsByPosId[$incomingPosId])) {
+                        $existing = $productsByPosId[$incomingPosId];
+                    }
 
                     if ($existing && !$forceOverwrite && $incomingUtc && $existing->updated_at) {
                         if ($existing->updated_at->copy()->utc()->gt($incomingUtc)) {
@@ -1021,16 +1046,51 @@ class CloudSyncService
                     $attrs = $this->mapProductPayloadToAttributes($prodData, $existing, $formulaIdsByCode);
 
                     if ($existing) {
+                        $oldSku = strtoupper(trim((string) $existing->sku));
+                        $oldPosId = ($existing->pos_product_id !== null && (int) $existing->pos_product_id > 0)
+                            ? (int) $existing->pos_product_id
+                            : null;
+
+                        if ($oldSku !== $sku && !isset($productsBySku[$sku])) {
+                            $attrs['sku'] = $sku;
+                        }
+
                         if (!$this->productAttributesChanged($existing, $attrs)) {
                             continue;
                         }
+
                         $existing->fill($attrs);
                         $this->saveWithNodeTimestamp($existing, $incomingUtc);
+
+                        $finalSku = strtoupper(trim((string) $existing->sku));
+                        if ($oldSku !== '' && $oldSku !== $finalSku) {
+                            unset($productsBySku[$oldSku], $this->importProductIdsBySku[$oldSku]);
+                        }
+                        if ($finalSku !== '') {
+                            $productsBySku[$finalSku] = $existing;
+                            $this->importProductIdsBySku[$finalSku] = (int) $existing->id;
+                        }
+
+                        $newPosId = ($existing->pos_product_id !== null && (int) $existing->pos_product_id > 0)
+                            ? (int) $existing->pos_product_id
+                            : null;
+                        if ($oldPosId !== null && $oldPosId !== $newPosId && isset($productsByPosId[$oldPosId]) && (int) $productsByPosId[$oldPosId]->id === (int) $existing->id) {
+                            unset($productsByPosId[$oldPosId]);
+                        }
+                        if ($newPosId !== null) {
+                            $productsByPosId[$newPosId] = $existing;
+                        }
                     } else {
                         $product = new BagProduct(array_merge(['sku' => $sku], $attrs));
                         $this->saveWithNodeTimestamp($product, $incomingUtc);
                         $productsBySku[$sku] = $product;
                         $this->importProductIdsBySku[$sku] = (int) $product->id;
+                        $newPosId = ($product->pos_product_id !== null && (int) $product->pos_product_id > 0)
+                            ? (int) $product->pos_product_id
+                            : null;
+                        if ($newPosId !== null) {
+                            $productsByPosId[$newPosId] = $product;
+                        }
                         if ($this->importFallbackProductId === null) {
                             $this->importFallbackProductId = (int) $product->id;
                         }
@@ -1915,6 +1975,10 @@ class CloudSyncService
                 }
             } elseif (in_array($key, $boolKeys, true)) {
                 if ((bool) $curVal !== (bool) $newVal) {
+                    return true;
+                }
+            } elseif ($key === 'sku') {
+                if (strtoupper(trim((string) ($curVal ?? ''))) !== strtoupper(trim((string) ($newVal ?? '')))) {
                     return true;
                 }
             } else {

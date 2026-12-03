@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\BagMachine;
+use App\Models\BagMachineIncident;
 use App\Models\BagProduct;
 use App\Models\BagProduction;
 use App\Models\BagShift;
@@ -1176,5 +1177,177 @@ class ProductSyncRedesignTest extends TestCase
         $this->assertSame(2, RawMaterialTransfer::count());
         $this->assertSame($expectedSyncA, RawMaterialTransfer::find($minIdA)->sync_id);
         $this->assertSame($expectedSyncB, RawMaterialTransfer::find($minIdB)->sync_id);
+    }
+
+    public function test_import_deltas_renames_existing_product_matched_by_pos_product_id_without_duplicating(): void
+    {
+        $service = app(CloudSyncService::class);
+
+        $localProd = BagProduct::create([
+            'sku'            => 'POS-707',
+            'pos_product_id' => 707,
+            'name'           => 'BOLSA DE HIELO 34X74 C-15 1 MILLAR',
+            'category'       => 'Bolsas',
+            'unit_weight_kg' => 8.0,
+            'cost'           => 10.0,
+            'price'          => 20.0,
+            'is_active'      => true,
+        ]);
+
+        $newerUtc = now()->addMinutes(5)->utc()->toIso8601String();
+        $payload = [
+            'products' => [[
+                'sku'                 => 'B04BH3474C15',
+                'pos_product_id'      => 707,
+                'name'                => 'BOLSA DE HIELO 34X74 C-15 1 MILLAR',
+                'category'            => 'Bolsas',
+                'unit_weight_kg'      => 8.0,
+                'cost'                => 10.0,
+                'price'               => 20.0,
+                'pos_reference_price' => 25.0,
+                'is_active'           => true,
+                'updated_at'          => $newerUtc,
+            ]],
+        ];
+
+        $imported = $service->importDeltas($payload);
+
+        $this->assertSame(1, $imported);
+        $this->assertSame(1, BagProduct::where('pos_product_id', 707)->count());
+        $this->assertDatabaseMissing('bag_products', ['sku' => 'POS-707']);
+
+        $localProd->refresh();
+        $this->assertSame('B04BH3474C15', $localProd->sku);
+        $this->assertEquals(25.0, (float) $localProd->pos_reference_price);
+
+        // Re-importing same payload is idempotent (0 writes, 0 duplicates)
+        $this->assertSame(0, $service->importDeltas($payload));
+        $this->assertSame(1, BagProduct::where('pos_product_id', 707)->count());
+    }
+
+    public function test_deduplicate_bag_products_by_pos_product_id_migration_merges_fks_and_removes_pos_placeholder(): void
+    {
+        $user = User::factory()->create(['role' => 'operator']);
+        $machine = BagMachine::create(['name' => 'Selladora Dedup', 'code' => 'SEL-DEDUP-1', 'type' => 'selladora', 'is_active' => true]);
+        $shift = BagShift::create([
+            'sync_id'    => 'SHIFT-DEDUP-01',
+            'user_id'    => $user->id,
+            'machine_id' => $machine->id,
+            'shift_type' => 'diurno',
+            'start_time' => now()->subHour(),
+            'status'     => 'open',
+        ]);
+
+        // 1. Create orphan POS placeholder and real-SKU duplicate sharing pos_product_id = 707
+        $tempPlaceholder = BagProduct::create([
+            'sku'            => 'POS-707',
+            'pos_product_id' => 707,
+            'name'           => 'BOLSA DE HIELO 34X74 C-15 1 MILLAR',
+            'unit_weight_kg' => 6.0,
+            'cost'           => 11.50,
+            'price'          => 21.00,
+            'is_active'      => true,
+        ]);
+
+        $realProduct = BagProduct::create([
+            'sku'            => 'B04BH3474C15',
+            'pos_product_id' => 707,
+            'name'           => 'BOLSA DE HIELO 34X74 C-15 1 MILLAR',
+            'unit_weight_kg' => 0.0,
+            'cost'           => 0.0,
+            'price'          => 0.0,
+            'is_active'      => true,
+        ]);
+
+        $production = BagProduction::create([
+            'sync_id'      => 'PROD-FK-707',
+            'bag_shift_id' => $shift->id,
+            'user_id'      => $user->id,
+            'machine_id'   => $machine->id,
+            'product_id'   => $tempPlaceholder->id,
+            'quantity'     => 1,
+            'weight'       => 6.0,
+        ]);
+
+        $incident = BagMachineIncident::create([
+            'machine_id'    => $machine->id,
+            'production_id' => $production->id,
+            'product_id'    => $tempPlaceholder->id,
+            'user_id'       => $user->id,
+            'title'         => 'Incidente de prueba FK',
+            'description'   => 'Apuntaba al POS-707 temporal',
+        ]);
+
+        CloudSyncDeletion::query()->delete();
+
+        $migration = require database_path('migrations/2026_12_03_000003_deduplicate_bag_products_by_pos_product_id.php');
+        $migration->up();
+
+        $this->assertSame(1, BagProduct::where('pos_product_id', 707)->count());
+        $this->assertDatabaseMissing('bag_products', ['id' => $tempPlaceholder->id]);
+        $this->assertDatabaseHas('bag_products', ['id' => $realProduct->id, 'sku' => 'B04BH3474C15']);
+
+        // Technical specs preserved onto keeper when realProduct lacked them
+        $realProduct->refresh();
+        $this->assertEquals(11.50, (float) $realProduct->cost);
+        $this->assertEquals(21.00, (float) $realProduct->price);
+        $this->assertEquals(6.0, (float) $realProduct->unit_weight_kg);
+
+        // Both foreign keys reassigned cleanly
+        $this->assertSame($realProduct->id, $production->fresh()->product_id);
+        $this->assertSame($realProduct->id, $incident->fresh()->product_id);
+
+        // Zero false tombstones emitted
+        $this->assertDatabaseMissing('cloud_sync_deletions', [
+            'entity_type' => 'product',
+            'sync_id'     => 'POS-707',
+        ]);
+
+        // Idempotent second run
+        $migration->up();
+        $this->assertSame(1, BagProduct::where('pos_product_id', 707)->count());
+    }
+
+    public function test_manual_sku_rename_without_pos_product_id_records_old_sku_tombstone(): void
+    {
+        $admin = User::factory()->create(['role' => 'superadmin']);
+        $this->actingAs($admin);
+
+        $product = BagProduct::create([
+            'sku'            => 'MANUAL-OLD-01',
+            'name'           => 'Bolsa Manual Antes',
+            'pos_product_id' => null,
+            'unit_weight_kg' => 2.5,
+            'cost'           => 5.0,
+            'price'          => 10.0,
+            'is_active'      => true,
+        ]);
+
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://bolsas.plasticosmyf.com/api/cloud-sync/push' => Http::response(['success' => true], 200),
+        ]);
+
+        $response = $this->put(route('products.update', $product->id), [
+            'name'  => 'Bolsa Manual Renombrada',
+            'sku'   => 'MANUAL-NEW-01',
+            'cost'  => 5.5,
+            'price' => 11.0,
+        ]);
+
+        $response->assertRedirect();
+
+        $this->assertDatabaseHas('bag_products', [
+            'id'   => $product->id,
+            'sku'  => 'MANUAL-NEW-01',
+            'name' => 'Bolsa Manual Renombrada',
+        ]);
+        $this->assertDatabaseMissing('bag_products', ['sku' => 'MANUAL-OLD-01']);
+        $this->assertDatabaseHas('cloud_sync_deletions', [
+            'entity_type' => 'product',
+            'sync_id'     => 'MANUAL-OLD-01',
+        ]);
+
+        Http::assertSentCount(2);
     }
 }
