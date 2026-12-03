@@ -1095,10 +1095,15 @@ class BagFactoryWebController extends Controller
     }
 
     // ==================== GESTIÓN DE PRODUCTOS / BOLSAS ====================
-    public function productsIndex()
+    public function productsIndex(Request $request)
     {
         $products = BagProduct::orderBy('name')->get();
-        return view('products.index', compact('products'));
+        $search = trim((string) $request->query('q', ''));
+        $statusFilter = in_array($request->query('status'), ['active', 'inactive'], true)
+            ? (string) $request->query('status')
+            : 'all';
+
+        return view('products.index', compact('products', 'search', 'statusFilter'));
     }
 
     public function productsStore(Request $request)
