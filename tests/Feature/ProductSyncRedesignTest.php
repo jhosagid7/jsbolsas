@@ -2,8 +2,12 @@
 
 namespace Tests\Feature;
 
+use App\Models\BagMachine;
 use App\Models\BagProduct;
+use App\Models\BagProduction;
+use App\Models\BagShift;
 use App\Models\CloudSyncDeletion;
+use App\Models\CloudSyncLog;
 use App\Models\CloudSyncState;
 use App\Models\FormulaVersion;
 use App\Models\FormulaVersionItem;
@@ -741,5 +745,301 @@ class ProductSyncRedesignTest extends TestCase
             }
             @unlink($flagFile);
         }
+    }
+
+    public function test_push_deltas_splits_large_payload_into_ordered_chunks_and_uses_log_fallback_cursor(): void
+    {
+        $service = app(CloudSyncService::class);
+
+        // 1. When cloud_sync_states is empty (upgrade from v2.3.2), fallback to last successful push log even if RawMaterial is empty
+        $this->assertEquals(0, RawMaterial::count());
+        $logTime = now()->subMinutes(5);
+        CloudSyncLog::create([
+            'node_role'      => 'local',
+            'direction'      => 'both',
+            'status'         => 'success',
+            'records_pushed' => 10,
+            'records_pulled' => 2,
+            'synced_at'      => $logTime,
+        ]);
+
+        $fallbackCursor = $service->getLastPushCursor();
+        $this->assertNotNull($fallbackCursor);
+        $this->assertLessThanOrEqual(2, abs($fallbackCursor->timestamp - $logTime->timestamp));
+
+        // 2. Clear logs/cursors and create > chunkSize items to verify chunking order and state persistence
+        CloudSyncLog::query()->delete();
+        CloudSyncState::query()->delete();
+
+        $user = User::factory()->create(['email' => 'chunk.op@bolsas.test', 'role' => 'operator']);
+        $machine = BagMachine::create(['name' => 'Selladora Chunk', 'code' => 'SEL-CHUNK-01', 'type' => 'selladora', 'is_active' => true]);
+        $formula = ProductionFormula::create(['name' => 'Formula Chunk', 'code' => 'FORM-CHUNK-01', 'description' => 'Test', 'is_active' => true]);
+        $product = BagProduct::create([
+            'sku'                   => 'SKU-CHUNK-01',
+            'name'                  => 'Bolsa Chunk 20x30',
+            'production_formula_id' => $formula->id,
+            'unit_weight_kg'        => 2.0,
+            'is_active'             => true,
+        ]);
+        $shift = BagShift::create([
+            'sync_id'    => 'SHIFT-CHUNK-01',
+            'user_id'    => $user->id,
+            'machine_id' => $machine->id,
+            'shift_type' => 'diurno',
+            'start_time' => now()->subHour(),
+            'status'     => 'open',
+        ]);
+
+        for ($i = 1; $i <= 5; $i++) {
+            BagProduction::create([
+                'sync_id'       => "PROD-CHUNK-{$i}",
+                'bag_shift_id'  => $shift->id,
+                'user_id'       => $user->id,
+                'machine_id'    => $machine->id,
+                'product_id'    => $product->id,
+                'quantity'      => 1,
+                'weight'        => 5.0 + $i,
+                'original_weight' => 5.0 + $i,
+                'qr_code'       => "QR-CHUNK-0{$i}",
+            ]);
+        }
+
+        $sentPayloads = [];
+        $attempt = 0;
+        $failOnAttempt = null;
+        Http::preventStrayRequests();
+        Http::fake(function ($request) use (&$sentPayloads, &$attempt, &$failOnAttempt, $service) {
+            if ($request->url() === 'https://bolsas.plasticosmyf.com/api/cloud-sync/push') {
+                $attempt++;
+                if ($failOnAttempt !== null && $attempt === $failOnAttempt) {
+                    return Http::response(['success' => false, 'message' => 'Simulated timeout/error'], 500);
+                }
+                $payload = $request->data()['payload'] ?? [];
+                $sentPayloads[] = $payload;
+                $this->assertLessThanOrEqual(2, $service->countPayloadItems($payload));
+
+                return Http::response(['success' => true, 'processed_count' => $service->countPayloadItems($payload)], 200);
+            }
+
+            return Http::response(['error' => 'unexpected'], 404);
+        });
+
+        $pushRes = $service->pushDeltas(null, 2);
+
+        $this->assertGreaterThanOrEqual(3, $pushRes['chunks']);
+        $this->assertCount($pushRes['chunks'], $sentPayloads);
+        $this->assertNotNull(CloudSyncState::getValue('cloud_sync_last_pushed_at'));
+
+        // Verify dependency order across chunks: formulas <= products, and shifts strictly before productions
+        $formulaIdx = null;
+        $productIdx = null;
+        $shiftIdx = null;
+        $firstProdIdx = null;
+        $pushedProdIds = [];
+
+        foreach ($sentPayloads as $idx => $chunk) {
+            if (!empty($chunk['formulas']) && $formulaIdx === null) {
+                $formulaIdx = $idx;
+            }
+            if (!empty($chunk['products']) && $productIdx === null) {
+                $productIdx = $idx;
+            }
+            if (!empty($chunk['shifts']) && $shiftIdx === null) {
+                $shiftIdx = $idx;
+            }
+            if (!empty($chunk['productions'])) {
+                if ($firstProdIdx === null) {
+                    $firstProdIdx = $idx;
+                }
+                foreach ($chunk['productions'] as $pRow) {
+                    $pushedProdIds[] = $pRow['sync_id'];
+                }
+            }
+        }
+
+        $this->assertNotNull($formulaIdx);
+        $this->assertNotNull($productIdx);
+        $this->assertNotNull($shiftIdx);
+        $this->assertNotNull($firstProdIdx);
+        $this->assertLessThanOrEqual($productIdx, $formulaIdx);
+        $this->assertLessThan($firstProdIdx, $shiftIdx);
+        for ($i = 1; $i <= 5; $i++) {
+            $this->assertContains("PROD-CHUNK-{$i}", $pushedProdIds);
+        }
+
+        // 3. Partial chunk failure must NOT save cloud_sync_last_pushed_at
+        CloudSyncState::where('key', 'cloud_sync_last_pushed_at')->delete();
+        $attempt = 0;
+        $failOnAttempt = 2;
+
+        try {
+            $service->pushDeltas(null, 2);
+            $this->fail('Expected exception when second chunk failed.');
+        } catch (\Exception $e) {
+            $this->assertStringContainsString('2/', $e->getMessage());
+        }
+
+        $this->assertNull(CloudSyncState::getValue('cloud_sync_last_pushed_at'));
+    }
+
+    public function test_sync_all_runs_pull_even_when_push_times_out_and_updates_products(): void
+    {
+        RawMaterial::create([
+            'code'        => 'RM-EXIST-01',
+            'name'        => 'Resina Existente',
+            'base_price'  => 1.0,
+            'final_price' => 1.26,
+            'is_active'   => true,
+        ]);
+
+        $olderTs = now()->subHours(2);
+        $existingProd = new BagProduct([
+            'sku'            => 'SKU-TO-DEACTIVATE',
+            'name'           => 'Bolsa Activa Antes',
+            'unit_weight_kg' => 3.0,
+            'price'          => 15.0,
+            'is_active'      => true,
+        ]);
+        $existingProd->timestamps = false;
+        $existingProd->created_at = $olderTs;
+        $existingProd->updated_at = $olderTs;
+        $existingProd->save();
+
+        $newerUtc = now()->utc()->toIso8601String();
+
+        Http::preventStrayRequests();
+        Http::fake([
+            'https://bolsas.plasticosmyf.com/api/cloud-sync/handshake' => Http::response(['success' => true], 200),
+            'https://bolsas.plasticosmyf.com/api/cloud-sync/push'      => fn () => throw new ConnectionException('cURL error 28: Operation timed out after 25000 milliseconds'),
+            'https://bolsas.plasticosmyf.com/api/cloud-sync/pull'      => Http::response([
+                'success'     => true,
+                'server_time' => $newerUtc,
+                'payload'     => [
+                    'products' => [
+                        [
+                            'sku'        => 'SKU-TO-DEACTIVATE',
+                            'name'       => 'Bolsa Desactivada En VPS',
+                            'is_active'  => false,
+                            'updated_at' => $newerUtc,
+                        ],
+                        [
+                            'sku'            => 'SKU-NEW-FROM-VPS',
+                            'name'           => 'Producto Nuevo VPS',
+                            'unit_weight_kg' => 4.5,
+                            'price'          => 24.00,
+                            'is_active'      => true,
+                            'updated_at'     => $newerUtc,
+                        ],
+                    ],
+                ],
+            ], 200),
+        ]);
+
+        $result = app(CloudSyncService::class)->syncAll(false);
+
+        $this->assertFalse($result['success']);
+        $this->assertTrue($result['partial']);
+        $this->assertSame(2, $result['records_pulled']);
+        $this->assertNotEmpty($result['push_error']);
+        $this->assertNull($result['pull_error']);
+
+        $existingProd->refresh();
+        $this->assertFalse((bool) $existingProd->is_active);
+        $this->assertEquals('Bolsa Desactivada En VPS', $existingProd->name);
+        $this->assertDatabaseHas('bag_products', ['sku' => 'SKU-NEW-FROM-VPS', 'is_active' => 1]);
+        $this->assertNotNull(CloudSyncState::getValue('cloud_sync_last_pulled_server_time'));
+        $this->assertNull(CloudSyncState::getValue('cloud_sync_last_pushed_at'));
+
+        $latestLog = CloudSyncLog::latest('id')->first();
+        $this->assertNotNull($latestLog);
+        $this->assertSame('partial', $latestLog->status);
+        $this->assertSame(2, (int) $latestLog->records_pulled);
+    }
+
+    public function test_import_deltas_preloads_maps_and_skips_unchanged_productions_without_n_plus_1(): void
+    {
+        $service = app(CloudSyncService::class);
+        $recordedIso = now()->subMinutes(30)->utc()->startOfSecond()->toIso8601String();
+        $shiftStartIso = now()->subHours(2)->utc()->startOfSecond()->toIso8601String();
+
+        $productions = [];
+        for ($i = 1; $i <= 30; $i++) {
+            $productions[] = [
+                'sync_id'                  => "PROD-BULK-{$i}",
+                'shift_sync_id'            => 'SHIFT-BULK-01',
+                'product_sku'              => 'SKU-BULK-01',
+                'machine_code'             => 'EXT-BULK-01',
+                'user_email'               => 'op.bulk@bolsas.test',
+                'quantity'                 => 2,
+                'weight'                   => 10.5,
+                'original_weight'          => 10.5,
+                'waste_weight_kg'          => 0.25,
+                'is_waste_record'          => false,
+                'recorded_at'              => $recordedIso,
+                'status'                   => 'approved',
+                'is_printed'               => true,
+                'weight_quality_grade'     => 'A',
+                'weight_deviation_percent' => 0.0,
+                'completed_packages_count' => 2,
+                'fractional_units'         => 0,
+                'is_package_completed'     => true,
+                'labor_earned_amount'      => 1.50,
+                'labor_retained_amount'    => 0.0,
+                'qr_code'                  => "QR-BULK-{$i}",
+                'metadata'                 => ['batch' => 'B1', 'seq' => $i],
+            ];
+        }
+
+        $payload = [
+            'users' => [[
+                'name'     => 'Operario Bulk',
+                'email'    => 'op.bulk@bolsas.test',
+                'password' => bcrypt('secret123'),
+                'profile'  => 'operario',
+                'role'     => 'operario',
+                'status'   => 'Active',
+            ]],
+            'machines' => [[
+                'code'      => 'EXT-BULK-01',
+                'name'      => 'Extrusora Bulk 01',
+                'type'      => 'extrusora',
+                'is_active' => true,
+            ]],
+            'products' => [[
+                'sku'            => 'SKU-BULK-01',
+                'name'           => 'Bolsa Bulk 25x35',
+                'unit_weight_kg' => 5.25,
+                'is_active'      => true,
+            ]],
+            'shifts' => [[
+                'sync_id'        => 'SHIFT-BULK-01',
+                'user_email'     => 'op.bulk@bolsas.test',
+                'machine_code'   => 'EXT-BULK-01',
+                'shift_type'     => 'diurno',
+                'start_time'     => $shiftStartIso,
+                'end_time'       => null,
+                'status'         => 'open',
+                'total_packages' => 60,
+                'total_weight'   => 315.0,
+                'notes'          => 'Turno bulk',
+            ]],
+            'productions' => $productions,
+        ];
+
+        $firstImported = $service->importDeltas($payload);
+        $this->assertSame(34, $firstImported);
+        $this->assertSame(30, BagProduction::where('sync_id', 'like', 'PROD-BULK-%')->count());
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        try {
+            $secondImported = $service->importDeltas($payload);
+            $queries = DB::getQueryLog();
+        } finally {
+            DB::disableQueryLog();
+        }
+
+        $this->assertSame(0, $secondImported);
+        $this->assertLessThanOrEqual(25, count($queries), 'Expected preloaded O(1) maps with <= 25 queries, executed ' . count($queries));
     }
 }

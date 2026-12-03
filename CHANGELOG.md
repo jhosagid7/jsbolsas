@@ -2,6 +2,15 @@
 
 Todos los cambios notables de este proyecto se documentarán en este archivo.
 
+## [2.3.4] - 2026-12-03
+
+### Fixed
+- **Desacople de sincronización y subida por lotes (`CloudSyncService`)**:
+  - `syncAll()` ahora ejecuta `pushDeltas()` y `pullDeltas()` en bloques `try/catch` independientes (estado `'partial'` en `cloud_sync_logs` cuando solo una dirección falla), evitando que un timeout de subida bloquee la descarga de productos, precios y etiquetas desde el VPS.
+  - `pushDeltas()` divide envíos masivos en lotes ordenados de 150 registros por POST (`buildPushChunks()`), aumenta el timeout a 60s (`BULK_HTTP_TIMEOUT_SECONDS`), usa fallback seguro de cursor desde `cloud_sync_logs` cuando `cloud_sync_states` aún está vacío y solo persiste `cloud_sync_last_pushed_at` al completar todos los lotes.
+  - `importDeltas()` precarga mapas en memoria (`users`, `machines`, `raw_materials`, `stocks`, `formulas`, `products`, `shifts`, `productions`, `transfers`, `audits`, `cloud_sync_deletions`), elimina consultas N+1 por fila y omite escrituras innecesarias cuando un registro existente no cambió.
+  - Lock de `/cloud-sync/tick` ampliado a 90s para subidas iniciales por lotes.
+
 ## [2.3.3] - 2026-12-03
 
 ### Added

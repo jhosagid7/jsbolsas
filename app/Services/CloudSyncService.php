@@ -27,9 +27,24 @@ use App\Models\CloudSyncState;
 
 class CloudSyncService
 {
+    public const PUSH_CHUNK_SIZE = 150;
+    public const BULK_HTTP_TIMEOUT_SECONDS = 60;
+
     protected string $cloudUrl;
     protected string $syncToken;
     protected string $nodeRole;
+
+    /** @var array<string, int>|null */
+    protected ?array $importUserIdsByEmail = null;
+    protected ?int $importFallbackUserId = null;
+
+    /** @var array<string, int>|null */
+    protected ?array $importMachineIdsByCode = null;
+    protected ?int $importFallbackMachineId = null;
+
+    /** @var array<string, int>|null */
+    protected ?array $importProductIdsBySku = null;
+    protected ?int $importFallbackProductId = null;
 
     public function __construct()
     {
@@ -91,7 +106,7 @@ class CloudSyncService
                 ->post("{$this->cloudUrl}/api/cloud-sync/handshake", [
                     'node_role'   => $this->nodeRole,
                     'timestamp'   => now()->utc()->toIso8601String(),
-                    'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.3',
+                    'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.4',
                 ]);
 
             $latency = round((microtime(true) - $start) * 1000, 1);
@@ -144,6 +159,16 @@ class CloudSyncService
                 return Carbon::parse($saved)->timezone(config('app.timezone'));
             } catch (\Throwable $e) {
             }
+        }
+
+        // Fallback seguro tras actualizar a v2.3.3+: evitar re-subir miles de registros históricos si cloud_sync_logs ya tiene éxito previo
+        $lastPushLog = CloudSyncLog::where('status', 'success')
+            ->whereIn('direction', ['both', 'push'])
+            ->latest('synced_at')
+            ->first();
+
+        if ($lastPushLog && $lastPushLog->synced_at) {
+            return Carbon::parse($lastPushLog->synced_at)->timezone(config('app.timezone'));
         }
 
         return $this->getLastSyncTime();
@@ -487,16 +512,131 @@ class CloudSyncService
 
     /**
      * Importa registros recibidos aplicando resolución de conflictos LWW (updated_at),
-     * anti-ping-pong por comparación de valores reales y tombstones sin resurrección.
+     * anti-ping-pong por comparación de valores reales, precarga en memoria (sin N+1)
+     * y tombstones sin resurrección.
      */
     public function importDeltas(array $payload, bool $forceOverwrite = false): int
     {
         $processed = 0;
 
+        $hasDeletions = !empty($payload['deletions']) && is_array($payload['deletions']);
+        $hasUsers = !empty($payload['users']) && is_array($payload['users']);
+        $hasMachines = !empty($payload['machines']) && is_array($payload['machines']);
+        $hasRawMaterials = !empty($payload['raw_materials']) && is_array($payload['raw_materials']);
+        $hasStocks = !empty($payload['stocks']) && is_array($payload['stocks']);
+        $hasFormulas = !empty($payload['formulas']) && is_array($payload['formulas']);
+        $hasProducts = !empty($payload['products']) && is_array($payload['products']);
+        $hasShifts = !empty($payload['shifts']) && is_array($payload['shifts']);
+        $hasProductions = !empty($payload['productions']) && is_array($payload['productions']);
+        $hasTransfers = !empty($payload['transfers']) && is_array($payload['transfers']);
+        $hasAudits = !empty($payload['audits']) && is_array($payload['audits']);
+        $hasCostSettings = !empty($payload['cost_settings']) && is_array($payload['cost_settings']);
+
+        $needsDeletions = $hasDeletions || $hasProducts || $hasShifts || $hasProductions;
+        $hasDeletionsTable = $needsDeletions && Schema::hasTable('cloud_sync_deletions');
+
+        $needsUsers = $hasUsers || $hasShifts || $hasProductions || $hasTransfers || $hasAudits;
+        $hasUserStatusCol = $hasUsers && Schema::hasColumn('users', 'status');
+        $hasUserRoleCol = $hasUsers && Schema::hasColumn('users', 'role');
+
+        $needsMachines = $hasMachines || $hasShifts || $hasProductions;
+        $needsRawMaterials = $hasRawMaterials || $hasStocks || $hasFormulas || $hasTransfers;
+        $needsProducts = $hasProducts || $hasProductions || ($hasDeletions && collect($payload['deletions'])->contains('entity_type', 'product'));
+
         DB::beginTransaction();
         try {
+            // ── Precarga en memoria (evita N+1 queries en lotes grandes) ──
+            $deletionsByTypeSync = [];
+            $deletedNonProductSyncIds = [];
+            $productTombstonesBySku = [];
+            if ($hasDeletionsTable) {
+                foreach (CloudSyncDeletion::all() as $delRow) {
+                    if ($delRow->entity_type === 'product') {
+                        $uDelSku = strtoupper(trim((string) $delRow->sync_id));
+                        $productTombstonesBySku[$uDelSku] = $delRow;
+                        $deletionsByTypeSync['product|' . $uDelSku] = $delRow;
+                    } else {
+                        $deletedNonProductSyncIds[$delRow->sync_id] = true;
+                        $deletionsByTypeSync[$delRow->entity_type . '|' . $delRow->sync_id] = $delRow;
+                    }
+                }
+            }
+
+            $usersByEmail = [];
+            if ($needsUsers) {
+                $this->importUserIdsByEmail = [];
+                $this->importFallbackUserId = null;
+                foreach (User::all() as $u) {
+                    $emailKey = strtolower(trim((string) $u->email));
+                    if ($emailKey !== '') {
+                        $usersByEmail[$emailKey] = $u;
+                        $this->importUserIdsByEmail[$emailKey] = (int) $u->id;
+                    }
+                    if ($this->importFallbackUserId === null) {
+                        $this->importFallbackUserId = (int) $u->id;
+                    }
+                }
+            }
+
+            $machinesByCode = [];
+            if ($needsMachines) {
+                $this->importMachineIdsByCode = [];
+                $this->importFallbackMachineId = null;
+                foreach (BagMachine::all() as $m) {
+                    $machinesByCode[$m->code] = $m;
+                    $this->importMachineIdsByCode[$m->code] = (int) $m->id;
+                    if ($this->importFallbackMachineId === null) {
+                        $this->importFallbackMachineId = (int) $m->id;
+                    }
+                }
+            }
+
+            $rawMaterialsByCode = $needsRawMaterials
+                ? RawMaterial::all()->keyBy('code')->all()
+                : [];
+
+            $stocksByKey = [];
+            if ($hasStocks) {
+                foreach (RawMaterialStock::all() as $st) {
+                    $stocksByKey[$st->raw_material_id . ':' . $st->warehouse_type] = $st;
+                }
+            }
+
+            $formulasByCode = [];
+            $formulaIdsByCode = [];
+            if ($hasFormulas) {
+                foreach (ProductionFormula::with('currentVersion.items.rawMaterial')->get() as $f) {
+                    if (!empty($f->code)) {
+                        $formulasByCode[$f->code] = $f;
+                        $formulaIdsByCode[$f->code] = (int) $f->id;
+                    }
+                }
+            } elseif ($hasProducts || $hasProductions) {
+                foreach (ProductionFormula::pluck('id', 'code')->all() as $fCode => $fId) {
+                    if (!empty($fCode)) {
+                        $formulaIdsByCode[(string) $fCode] = (int) $fId;
+                    }
+                }
+            }
+
+            $productsBySku = [];
+            if ($needsProducts) {
+                $this->importProductIdsBySku = [];
+                $this->importFallbackProductId = null;
+                foreach (BagProduct::all() as $p) {
+                    $uSku = strtoupper(trim((string) $p->sku));
+                    if ($uSku !== '') {
+                        $productsBySku[$uSku] = $p;
+                        $this->importProductIdsBySku[$uSku] = (int) $p->id;
+                    }
+                    if ($this->importFallbackProductId === null) {
+                        $this->importFallbackProductId = (int) $p->id;
+                    }
+                }
+            }
+
             // -1. Procesar eliminaciones primero para limpiar registros eliminados en otros nodos
-            if (!empty($payload['deletions']) && Schema::hasTable('cloud_sync_deletions')) {
+            if ($hasDeletions && $hasDeletionsTable) {
                 foreach ($payload['deletions'] as $del) {
                     $entityType = $del['entity_type'] ?? '';
                     $syncId = trim((string) ($del['sync_id'] ?? ''));
@@ -508,21 +648,29 @@ class CloudSyncService
 
                     if ($entityType === 'production') {
                         BagProduction::where('sync_id', $syncId)->delete();
-                        CloudSyncDeletion::firstOrCreate([
-                            'entity_type' => $entityType,
-                            'sync_id'     => $syncId,
-                        ]);
+                        $delKey = 'production|' . $syncId;
+                        if (!isset($deletionsByTypeSync[$delKey])) {
+                            $deletionsByTypeSync[$delKey] = CloudSyncDeletion::firstOrCreate([
+                                'entity_type' => $entityType,
+                                'sync_id'     => $syncId,
+                            ]);
+                        }
+                        $deletedNonProductSyncIds[$syncId] = true;
                         $processed++;
                     } elseif ($entityType === 'shift') {
                         BagShift::where('sync_id', $syncId)->delete();
-                        CloudSyncDeletion::firstOrCreate([
-                            'entity_type' => $entityType,
-                            'sync_id'     => $syncId,
-                        ]);
+                        $delKey = 'shift|' . $syncId;
+                        if (!isset($deletionsByTypeSync[$delKey])) {
+                            $deletionsByTypeSync[$delKey] = CloudSyncDeletion::firstOrCreate([
+                                'entity_type' => $entityType,
+                                'sync_id'     => $syncId,
+                            ]);
+                        }
+                        $deletedNonProductSyncIds[$syncId] = true;
                         $processed++;
                     } elseif ($entityType === 'product') {
                         $sku = strtoupper($syncId);
-                        $existingProd = BagProduct::where('sku', $sku)->first();
+                        $existingProd = $productsBySku[$sku] ?? null;
                         $shouldDelete = true;
 
                         if ($existingProd && !$forceOverwrite && $delUtc && $existingProd->updated_at) {
@@ -535,16 +683,24 @@ class CloudSyncService
                             if ($existingProd) {
                                 BagProduct::$suppressSyncTombstone = true;
                                 try {
+                                    $deletedId = (int) $existingProd->id;
                                     $existingProd->delete();
                                 } finally {
                                     BagProduct::$suppressSyncTombstone = false;
                                 }
+                                unset($productsBySku[$sku], $this->importProductIdsBySku[$sku]);
+                                if ($this->importFallbackProductId === $deletedId) {
+                                    $this->importFallbackProductId = !empty($this->importProductIdsBySku)
+                                        ? reset($this->importProductIdsBySku)
+                                        : null;
+                                }
                             }
 
-                            $tombstone = CloudSyncDeletion::firstOrNew([
+                            $tombstoneKey = 'product|' . $sku;
+                            $tombstone = $productTombstonesBySku[$sku] ?? ($deletionsByTypeSync[$tombstoneKey] ?? CloudSyncDeletion::firstOrNew([
                                 'entity_type' => 'product',
                                 'sync_id'     => $sku,
-                            ]);
+                            ]));
                             $targetTs = $delUtc
                                 ? $delUtc->copy()->timezone(config('app.timezone'))
                                 : now();
@@ -562,88 +718,129 @@ class CloudSyncService
                                 $tombstone->updated_at = $targetTs;
                                 $tombstone->save();
                             }
-                            $processed++;
+                            $tombstoneWasCached = isset($productTombstonesBySku[$sku]);
+                            $productTombstonesBySku[$sku] = $tombstone;
+                            $deletionsByTypeSync[$tombstoneKey] = $tombstone;
+                            if ($existingProd || !$tombstoneWasCached) {
+                                $processed++;
+                            }
                         }
                     } else {
-                        CloudSyncDeletion::firstOrCreate([
-                            'entity_type' => $entityType,
-                            'sync_id'     => $syncId,
-                        ]);
+                        $delKey = $entityType . '|' . $syncId;
+                        if (!isset($deletionsByTypeSync[$delKey])) {
+                            $deletionsByTypeSync[$delKey] = CloudSyncDeletion::firstOrCreate([
+                                'entity_type' => $entityType,
+                                'sync_id'     => $syncId,
+                            ]);
+                        }
+                        $deletedNonProductSyncIds[$syncId] = true;
                         $processed++;
                     }
                 }
             }
 
             // 0. Usuarios y Operarios de Fábrica
-            if (!empty($payload['users'])) {
+            if ($hasUsers) {
                 foreach ($payload['users'] as $uData) {
-                    if (empty($uData['email'])) continue;
+                    $rawEmail = trim((string) ($uData['email'] ?? ''));
+                    if ($rawEmail === '') continue;
+                    $emailKey = strtolower($rawEmail);
                     $profileVal = $uData['profile'] ?? $uData['role'] ?? 'operario';
-                    $existingUser = User::where('email', $uData['email'])->first();
+                    $existingUser = $usersByEmail[$emailKey] ?? null;
+
                     if ($existingUser) {
                         $updateData = [
                             'name'                 => $uData['name'] ?? $existingUser->name,
                             'phone'                => $uData['phone'] ?? $existingUser->phone,
                             'profile'              => $profileVal,
-                            'weekly_salary'        => (float)($uData['weekly_salary'] ?? $existingUser->weekly_salary),
-                            'work_days_per_week'   => (int)($uData['work_days_per_week'] ?? $existingUser->work_days_per_week),
-                            'pay_partial_packages' => (bool)($uData['pay_partial_packages'] ?? $existingUser->pay_partial_packages),
+                            'weekly_salary'        => (float) ($uData['weekly_salary'] ?? $existingUser->weekly_salary),
+                            'work_days_per_week'   => (int) ($uData['work_days_per_week'] ?? $existingUser->work_days_per_week),
+                            'pay_partial_packages' => (bool) ($uData['pay_partial_packages'] ?? $existingUser->pay_partial_packages),
                         ];
                         if (!empty($uData['password'])) {
                             $updateData['password'] = $uData['password'];
                         }
-                        if (Schema::hasColumn('users', 'status') && !empty($uData['status'])) {
+                        if ($hasUserStatusCol && !empty($uData['status'])) {
                             $updateData['status'] = $uData['status'];
                         }
-                        if (Schema::hasColumn('users', 'role')) {
+                        if ($hasUserRoleCol) {
                             $updateData['role'] = $profileVal;
+                        }
+
+                        if (!$this->userAttributesChanged($existingUser, $updateData)) {
+                            continue;
                         }
                         $existingUser->update($updateData);
                     } else {
                         $insertData = [
                             'name'                 => $uData['name'] ?? 'Usuario Fábrica',
-                            'email'                => $uData['email'],
+                            'email'                => $rawEmail,
                             'password'             => $uData['password'] ?? bcrypt('password123'),
                             'phone'                => $uData['phone'] ?? null,
                             'profile'              => $profileVal,
-                            'weekly_salary'        => (float)($uData['weekly_salary'] ?? 90.00),
-                            'work_days_per_week'   => (int)($uData['work_days_per_week'] ?? 6),
-                            'pay_partial_packages' => (bool)($uData['pay_partial_packages'] ?? false),
+                            'weekly_salary'        => (float) ($uData['weekly_salary'] ?? 90.00),
+                            'work_days_per_week'   => (int) ($uData['work_days_per_week'] ?? 6),
+                            'pay_partial_packages' => (bool) ($uData['pay_partial_packages'] ?? false),
                             'created_at'           => now(),
                             'updated_at'           => now(),
                         ];
-                        if (Schema::hasColumn('users', 'status')) {
+                        if ($hasUserStatusCol) {
                             $insertData['status'] = $uData['status'] ?? 'Active';
                         }
-                        if (Schema::hasColumn('users', 'role')) {
+                        if ($hasUserRoleCol) {
                             $insertData['role'] = $profileVal;
                         }
-                        DB::table('users')->insert($insertData);
+                        $newUserId = (int) DB::table('users')->insertGetId($insertData);
+                        $newUser = User::find($newUserId);
+                        if ($newUser) {
+                            $usersByEmail[$emailKey] = $newUser;
+                        }
+                        $this->importUserIdsByEmail[$emailKey] = $newUserId;
+                        if ($this->importFallbackUserId === null) {
+                            $this->importFallbackUserId = $newUserId;
+                        }
                     }
                     $processed++;
                 }
             }
 
             // 0.1 Máquinas y Líneas de Producción
-            if (!empty($payload['machines'])) {
+            if ($hasMachines) {
                 foreach ($payload['machines'] as $mData) {
                     if (empty($mData['code'])) continue;
-                    BagMachine::updateOrCreate(
-                        ['code' => $mData['code']],
-                        [
-                            'name'      => $mData['name'] ?? $mData['code'],
-                            'type'      => in_array($mData['type'] ?? '', ['extrusora', 'selladora']) ? $mData['type'] : 'selladora',
-                            'is_active' => (bool)($mData['is_active'] ?? true),
-                        ]
-                    );
+                    $mCode = (string) $mData['code'];
+                    $attrs = [
+                        'name'      => $mData['name'] ?? $mCode,
+                        'type'      => in_array($mData['type'] ?? '', ['extrusora', 'selladora']) ? $mData['type'] : 'selladora',
+                        'is_active' => (bool) ($mData['is_active'] ?? true),
+                    ];
+                    $existingMachine = $machinesByCode[$mCode] ?? null;
+                    if ($existingMachine) {
+                        if (
+                            (string) ($existingMachine->name ?? '') === (string) $attrs['name']
+                            && (string) ($existingMachine->type ?? '') === (string) $attrs['type']
+                            && (bool) $existingMachine->is_active === $attrs['is_active']
+                        ) {
+                            continue;
+                        }
+                        $existingMachine->update($attrs);
+                    } else {
+                        $createdMachine = BagMachine::create(array_merge(['code' => $mCode], $attrs));
+                        $machinesByCode[$mCode] = $createdMachine;
+                        $this->importMachineIdsByCode[$mCode] = (int) $createdMachine->id;
+                        if ($this->importFallbackMachineId === null) {
+                            $this->importFallbackMachineId = (int) $createdMachine->id;
+                        }
+                    }
                     $processed++;
                 }
             }
 
             // 1. Materias Primas
-            if (!empty($payload['raw_materials'])) {
+            if ($hasRawMaterials) {
                 foreach ($payload['raw_materials'] as $matData) {
                     if (empty($matData['code'])) continue;
+                    $matCode = (string) $matData['code'];
 
                     $basePrice = (float) ($matData['base_price'] ?? $matData['cost_per_kg'] ?? 0);
                     $transport = (float) ($matData['transport_cost'] ?? $matData['shipping_cost_per_kg'] ?? 0.13);
@@ -652,7 +849,7 @@ class CloudSyncService
                         ? (float) $matData['final_price']
                         : RawMaterial::calculateFinalPrice($basePrice, $transport, $surcharge);
 
-                    $existingMat = RawMaterial::where('code', $matData['code'])->first();
+                    $existingMat = $rawMaterialsByCode[$matCode] ?? null;
                     $incomingUtc = !empty($matData['updated_at']) ? $this->parseUtc($matData['updated_at']) : null;
 
                     if ($existingMat && !$forceOverwrite && $incomingUtc && $existingMat->updated_at) {
@@ -662,7 +859,7 @@ class CloudSyncService
                     }
 
                     $attrs = [
-                        'name'           => $matData['name'] ?? $matData['code'],
+                        'name'           => $matData['name'] ?? $matCode,
                         'description'    => $matData['description'] ?? ($existingMat?->description),
                         'base_price'     => $basePrice,
                         'transport_cost' => $transport,
@@ -678,8 +875,9 @@ class CloudSyncService
                         $existingMat->fill($attrs);
                         $this->saveWithNodeTimestamp($existingMat, $incomingUtc);
                     } else {
-                        $mat = new RawMaterial(array_merge(['code' => $matData['code']], $attrs));
+                        $mat = new RawMaterial(array_merge(['code' => $matCode], $attrs));
                         $this->saveWithNodeTimestamp($mat, $incomingUtc);
+                        $rawMaterialsByCode[$matCode] = $mat;
                     }
 
                     $processed++;
@@ -687,31 +885,50 @@ class CloudSyncService
             }
 
             // 2. Existencias de Materias Primas por Depósito
-            if (!empty($payload['stocks'])) {
+            if ($hasStocks) {
                 foreach ($payload['stocks'] as $stData) {
-                    $mat = RawMaterial::where('code', $stData['raw_material_code'])->first();
+                    $matCode = $stData['raw_material_code'] ?? null;
+                    if (empty($matCode) || empty($stData['warehouse_type'])) continue;
+                    $mat = $rawMaterialsByCode[$matCode] ?? null;
                     if (!$mat) continue;
 
-                    RawMaterialStock::updateOrCreate(
-                        ['raw_material_id' => $mat->id, 'warehouse_type' => $stData['warehouse_type']],
-                        [
-                            'sacos_count' => (float)$stData['sacos_count'],
-                            'total_kg'    => (float)$stData['total_kg'],
-                        ]
-                    );
+                    $stockKey = $mat->id . ':' . $stData['warehouse_type'];
+                    $sacosCount = (float) ($stData['sacos_count'] ?? 0);
+                    $totalKg = (float) ($stData['total_kg'] ?? 0);
+                    $existingStock = $stocksByKey[$stockKey] ?? null;
+
+                    if ($existingStock) {
+                        if (
+                            abs((float) $existingStock->sacos_count - $sacosCount) <= 0.00005
+                            && abs((float) $existingStock->total_kg - $totalKg) <= 0.00005
+                        ) {
+                            continue;
+                        }
+                        $existingStock->update([
+                            'sacos_count' => $sacosCount,
+                            'total_kg'    => $totalKg,
+                        ]);
+                    } else {
+                        $createdStock = RawMaterialStock::create([
+                            'raw_material_id' => $mat->id,
+                            'warehouse_type'  => $stData['warehouse_type'],
+                            'sacos_count'     => $sacosCount,
+                            'total_kg'        => $totalKg,
+                        ]);
+                        $stocksByKey[$stockKey] = $createdStock;
+                    }
                     $processed++;
                 }
             }
 
             // 3. Fórmulas de Mezcla (SIEMPRE antes de Productos para resolver formula_code)
-            if (!empty($payload['formulas'])) {
+            if ($hasFormulas) {
                 foreach ($payload['formulas'] as $fData) {
                     if (empty($fData['code'])) continue;
+                    $fCode = (string) $fData['code'];
                     $incomingUtc = !empty($fData['updated_at']) ? $this->parseUtc($fData['updated_at']) : null;
 
-                    $formula = ProductionFormula::with('currentVersion.items.rawMaterial')
-                        ->where('code', $fData['code'])
-                        ->first();
+                    $formula = $formulasByCode[$fCode] ?? null;
 
                     if ($formula && !$forceOverwrite && $incomingUtc && $formula->updated_at) {
                         if ($formula->updated_at->copy()->utc()->gt($incomingUtc)) {
@@ -720,15 +937,17 @@ class CloudSyncService
                     }
 
                     $formulaAttrs = [
-                        'name'        => $fData['name'] ?? $fData['code'],
+                        'name'        => $fData['name'] ?? $fCode,
                         'description' => $fData['description'] ?? '',
                         'is_active'   => (bool) ($fData['is_active'] ?? true),
                     ];
 
                     $changed = false;
                     if (!$formula) {
-                        $formula = new ProductionFormula(array_merge(['code' => $fData['code']], $formulaAttrs));
+                        $formula = new ProductionFormula(array_merge(['code' => $fCode], $formulaAttrs));
                         $this->saveWithNodeTimestamp($formula, $incomingUtc);
+                        $formulasByCode[$fCode] = $formula;
+                        $formulaIdsByCode[$fCode] = (int) $formula->id;
                         $changed = true;
                     } elseif (
                         (string) ($formula->name ?? '') !== (string) $formulaAttrs['name']
@@ -743,8 +962,9 @@ class CloudSyncService
                     if (!empty($fData['items']) && is_array($fData['items'])) {
                         $itemsPayload = [];
                         foreach ($fData['items'] as $item) {
-                            if (empty($item['raw_material_code'])) continue;
-                            $rm = RawMaterial::where('code', $item['raw_material_code'])->first();
+                            $rmCode = $item['raw_material_code'] ?? null;
+                            if (empty($rmCode)) continue;
+                            $rm = $rawMaterialsByCode[$rmCode] ?? null;
                             if ($rm) {
                                 $itemsPayload[] = [
                                     'raw_material_id' => $rm->id,
@@ -761,6 +981,7 @@ class CloudSyncService
                                 $formula->save();
                                 $formula->timestamps = true;
                             }
+                            $formula->load('currentVersion.items.rawMaterial');
                             $changed = true;
                         }
                     }
@@ -772,28 +993,24 @@ class CloudSyncService
             }
 
             // 4. Catálogo de Productos (Ficha técnica completa + LWW + Anti-ping-pong + Tombstone)
-            if (!empty($payload['products'])) {
+            if ($hasProducts) {
                 foreach ($payload['products'] as $prodData) {
                     $sku = strtoupper(trim((string) ($prodData['sku'] ?? '')));
                     if ($sku === '') continue;
 
                     $incomingUtc = !empty($prodData['updated_at']) ? $this->parseUtc($prodData['updated_at']) : null;
 
-                    if (Schema::hasTable('cloud_sync_deletions')) {
-                        $tombstone = CloudSyncDeletion::where('entity_type', 'product')
-                            ->where('sync_id', $sku)
-                            ->first();
-
-                        if ($tombstone) {
-                            $tombstoneUtc = $tombstone->updated_at ? $tombstone->updated_at->copy()->utc() : null;
-                            if (!$incomingUtc || ($tombstoneUtc && $tombstoneUtc->gte($incomingUtc))) {
-                                continue;
-                            }
-                            $tombstone->delete();
+                    if ($hasDeletionsTable && isset($productTombstonesBySku[$sku])) {
+                        $tombstone = $productTombstonesBySku[$sku];
+                        $tombstoneUtc = $tombstone->updated_at ? $tombstone->updated_at->copy()->utc() : null;
+                        if (!$incomingUtc || ($tombstoneUtc && $tombstoneUtc->gte($incomingUtc))) {
+                            continue;
                         }
+                        $tombstone->delete();
+                        unset($productTombstonesBySku[$sku], $deletionsByTypeSync['product|' . $sku]);
                     }
 
-                    $existing = BagProduct::where('sku', $sku)->first();
+                    $existing = $productsBySku[$sku] ?? null;
 
                     if ($existing && !$forceOverwrite && $incomingUtc && $existing->updated_at) {
                         if ($existing->updated_at->copy()->utc()->gt($incomingUtc)) {
@@ -801,7 +1018,7 @@ class CloudSyncService
                         }
                     }
 
-                    $attrs = $this->mapProductPayloadToAttributes($prodData, $existing);
+                    $attrs = $this->mapProductPayloadToAttributes($prodData, $existing, $formulaIdsByCode);
 
                     if ($existing) {
                         if (!$this->productAttributesChanged($existing, $attrs)) {
@@ -812,6 +1029,11 @@ class CloudSyncService
                     } else {
                         $product = new BagProduct(array_merge(['sku' => $sku], $attrs));
                         $this->saveWithNodeTimestamp($product, $incomingUtc);
+                        $productsBySku[$sku] = $product;
+                        $this->importProductIdsBySku[$sku] = (int) $product->id;
+                        if ($this->importFallbackProductId === null) {
+                            $this->importFallbackProductId = (int) $product->id;
+                        }
                     }
 
                     $processed++;
@@ -819,143 +1041,254 @@ class CloudSyncService
             }
 
             // 5. Turnos de Operarios
-            if (!empty($payload['shifts'])) {
+            $shiftIdsBySyncId = [];
+            if ($hasShifts) {
+                $shiftSyncIds = [];
+                foreach ($payload['shifts'] as $sData) {
+                    if (!empty($sData['sync_id'])) {
+                        $shiftSyncIds[] = $sData['sync_id'];
+                    }
+                }
+                $existingShifts = $this->fetchModelsBySyncIdMap(BagShift::class, $shiftSyncIds);
+                foreach ($existingShifts as $sKey => $sModel) {
+                    $shiftIdsBySyncId[$sKey] = (int) $sModel->id;
+                }
+
                 foreach ($payload['shifts'] as $sData) {
                     if (empty($sData['sync_id'])) continue;
-                    if (Schema::hasTable('cloud_sync_deletions') && CloudSyncDeletion::where('sync_id', $sData['sync_id'])->exists()) {
+                    $syncId = (string) $sData['sync_id'];
+                    if (isset($deletedNonProductSyncIds[$syncId])) {
                         continue;
                     }
 
-                    BagShift::updateOrCreate(
-                        ['sync_id' => $sData['sync_id']],
-                        [
-                            'user_id'        => $this->resolveUserId($sData['user_email'] ?? null),
-                            'machine_id'     => $this->resolveMachineId($sData['machine_code'] ?? null),
-                            'shift_type'     => in_array($sData['shift_type'] ?? '', ['diurno', 'nocturno']) ? $sData['shift_type'] : 'diurno',
-                            'start_time'     => $sData['start_time'] ? Carbon::parse($sData['start_time']) : now(),
-                            'end_time'       => $sData['end_time'] ? Carbon::parse($sData['end_time']) : null,
-                            'status'         => in_array($sData['status'] ?? '', ['open', 'closed']) ? $sData['status'] : 'open',
-                            'total_packages' => (float)($sData['total_packages'] ?? 0),
-                            'total_weight'   => (float)($sData['total_weight'] ?? 0),
-                            'notes'          => $sData['notes'] ?? null,
-                        ]
-                    );
+                    $existingShift = $existingShifts[$syncId] ?? null;
+                    $startTime = !empty($sData['start_time'])
+                        ? $this->parseLocalTimestamp($sData['start_time'])
+                        : ($existingShift && $existingShift->start_time ? $existingShift->start_time->copy() : now());
+                    $endTime = !empty($sData['end_time'])
+                        ? $this->parseLocalTimestamp($sData['end_time'])
+                        : null;
+
+                    $attrs = [
+                        'user_id'        => $this->resolveUserId($sData['user_email'] ?? null),
+                        'machine_id'     => $this->resolveMachineId($sData['machine_code'] ?? null),
+                        'shift_type'     => in_array($sData['shift_type'] ?? '', ['diurno', 'nocturno']) ? $sData['shift_type'] : 'diurno',
+                        'start_time'     => $startTime ?: now(),
+                        'end_time'       => $endTime,
+                        'status'         => in_array($sData['status'] ?? '', ['open', 'closed']) ? $sData['status'] : 'open',
+                        'total_packages' => (float) ($sData['total_packages'] ?? 0),
+                        'total_weight'   => (float) ($sData['total_weight'] ?? 0),
+                        'notes'          => $sData['notes'] ?? null,
+                    ];
+
+                    if ($existingShift) {
+                        if (!$this->shiftAttributesChanged($existingShift, $attrs)) {
+                            continue;
+                        }
+                        $existingShift->fill($attrs);
+                        $existingShift->save();
+                    } else {
+                        $createdShift = BagShift::create(array_merge(['sync_id' => $syncId], $attrs));
+                        $existingShifts[$syncId] = $createdShift;
+                        $shiftIdsBySyncId[$syncId] = (int) $createdShift->id;
+                    }
                     $processed++;
                 }
             }
 
-            // 6. Producciones (Bobinas, Bultos, Mermas)
-            if (!empty($payload['productions'])) {
+            // 6. Producciones (Bobinas, Bultos, Mermas) — Precarga masiva O(1)
+            if ($hasProductions) {
+                $prodSyncIds = [];
+                $referencedShiftSyncIds = [];
+                foreach ($payload['productions'] as $pData) {
+                    if (!empty($pData['sync_id'])) {
+                        $prodSyncIds[] = $pData['sync_id'];
+                    }
+                    if (!empty($pData['shift_sync_id'])) {
+                        $referencedShiftSyncIds[] = $pData['shift_sync_id'];
+                    }
+                }
+
+                $existingProductions = $this->fetchModelsBySyncIdMap(BagProduction::class, $prodSyncIds);
+                $missingShiftIds = array_values(array_diff(array_unique($referencedShiftSyncIds), array_keys($shiftIdsBySyncId)));
+                foreach (array_chunk($missingShiftIds, 500) as $idChunk) {
+                    foreach (BagShift::whereIn('sync_id', $idChunk)->pluck('id', 'sync_id')->all() as $sKey => $sId) {
+                        $shiftIdsBySyncId[$sKey] = (int) $sId;
+                    }
+                }
+                $fallbackShiftId = null;
+
                 foreach ($payload['productions'] as $pData) {
                     if (empty($pData['sync_id'])) continue;
-                    if (Schema::hasTable('cloud_sync_deletions') && CloudSyncDeletion::where('sync_id', $pData['sync_id'])->exists()) {
+                    $syncId = (string) $pData['sync_id'];
+                    if (isset($deletedNonProductSyncIds[$syncId])) {
                         continue;
                     }
 
-                    $pShift = !empty($pData['shift_sync_id']) ? BagShift::where('sync_id', $pData['shift_sync_id'])->first() : null;
-                    $pForm = !empty($pData['formula_code']) ? ProductionFormula::where('code', $pData['formula_code'])->first() : null;
+                    $shiftSyncKey = $pData['shift_sync_id'] ?? null;
+                    if (!empty($shiftSyncKey) && isset($shiftIdsBySyncId[$shiftSyncKey])) {
+                        $shiftId = $shiftIdsBySyncId[$shiftSyncKey];
+                    } else {
+                        if ($fallbackShiftId === null) {
+                            $fallbackShiftId = (int) (BagShift::latest('id')->value('id') ?: 1);
+                        }
+                        $shiftId = $fallbackShiftId;
+                    }
 
-                    BagProduction::updateOrCreate(
-                        ['sync_id' => $pData['sync_id']],
-                        [
-                            'bag_shift_id'             => $pShift?->id ?: (BagShift::latest('id')->value('id') ?: 1),
-                            'product_id'               => $this->resolveProductId($pData['product_sku'] ?? null),
-                            'machine_id'               => $this->resolveMachineId($pData['machine_code'] ?? null),
-                            'user_id'                  => $this->resolveUserId($pData['user_email'] ?? null),
-                            'production_formula_id'    => $pForm?->id,
-                            'quantity'                 => (float)($pData['quantity'] ?? 1),
-                            'weight'                   => (float)($pData['weight'] ?? 0),
-                            'original_weight'          => (float)($pData['original_weight'] ?? $pData['weight'] ?? 0),
-                            'waste_weight_kg'          => (float)($pData['waste_weight_kg'] ?? 0),
-                            'is_waste_record'          => (bool)($pData['is_waste_record'] ?? false),
-                            'recorded_at'              => $pData['recorded_at'] ? Carbon::parse($pData['recorded_at']) : now(),
-                            'status'                   => in_array($pData['status'] ?? '', ['pending_review', 'approved', 'rejected']) ? $pData['status'] : 'pending_review',
-                            'is_printed'               => (bool)($pData['is_printed'] ?? false),
-                            'weight_quality_grade'     => $pData['weight_quality_grade'] ?? 'B',
-                            'weight_deviation_percent' => (float)($pData['weight_deviation_percent'] ?? 0),
-                            'completed_packages_count' => (float)($pData['completed_packages_count'] ?? 1),
-                            'fractional_units'         => (float)($pData['fractional_units'] ?? 0),
-                            'is_package_completed'     => (bool)($pData['is_package_completed'] ?? true),
-                            'labor_earned_amount'      => (float)($pData['labor_earned_amount'] ?? 0),
-                            'labor_retained_amount'    => (float)($pData['labor_retained_amount'] ?? 0),
-                            'qr_code'                  => $pData['qr_code'] ?? ('PKG-' . strtoupper(Str::random(10))),
-                            'metadata'                 => $pData['metadata'] ?? [],
-                        ]
-                    );
+                    $fCode = $pData['formula_code'] ?? null;
+                    $formulaId = (!empty($fCode) && isset($formulaIdsByCode[$fCode]))
+                        ? (int) $formulaIdsByCode[$fCode]
+                        : null;
+
+                    $existing = $existingProductions[$syncId] ?? null;
+                    $recordedAt = !empty($pData['recorded_at'])
+                        ? $this->parseLocalTimestamp($pData['recorded_at'])
+                        : ($existing && $existing->recorded_at ? $existing->recorded_at->copy() : now());
+                    $qrCode = !empty($pData['qr_code'])
+                        ? (string) $pData['qr_code']
+                        : ($existing && !empty($existing->qr_code) ? (string) $existing->qr_code : ('PKG-' . strtoupper(Str::random(10))));
+
+                    $attrs = [
+                        'bag_shift_id'             => $shiftId,
+                        'product_id'               => $this->resolveProductId($pData['product_sku'] ?? null),
+                        'machine_id'               => $this->resolveMachineId($pData['machine_code'] ?? null),
+                        'user_id'                  => $this->resolveUserId($pData['user_email'] ?? null),
+                        'production_formula_id'    => $formulaId,
+                        'quantity'                 => (float) ($pData['quantity'] ?? 1),
+                        'weight'                   => (float) ($pData['weight'] ?? 0),
+                        'original_weight'          => (float) ($pData['original_weight'] ?? $pData['weight'] ?? 0),
+                        'waste_weight_kg'          => (float) ($pData['waste_weight_kg'] ?? 0),
+                        'is_waste_record'          => (bool) ($pData['is_waste_record'] ?? false),
+                        'recorded_at'              => $recordedAt ?: now(),
+                        'status'                   => in_array($pData['status'] ?? '', ['pending_review', 'approved', 'rejected']) ? $pData['status'] : 'pending_review',
+                        'is_printed'               => (bool) ($pData['is_printed'] ?? false),
+                        'weight_quality_grade'     => $pData['weight_quality_grade'] ?? 'B',
+                        'weight_deviation_percent' => (float) ($pData['weight_deviation_percent'] ?? 0),
+                        'completed_packages_count' => (float) ($pData['completed_packages_count'] ?? 1),
+                        'fractional_units'         => (float) ($pData['fractional_units'] ?? 0),
+                        'is_package_completed'     => (bool) ($pData['is_package_completed'] ?? true),
+                        'labor_earned_amount'      => (float) ($pData['labor_earned_amount'] ?? 0),
+                        'labor_retained_amount'    => (float) ($pData['labor_retained_amount'] ?? 0),
+                        'qr_code'                  => $qrCode,
+                        'metadata'                 => is_array($pData['metadata'] ?? null) ? $pData['metadata'] : [],
+                    ];
+
+                    if ($existing) {
+                        if (!$this->productionAttributesChanged($existing, $attrs)) {
+                            continue;
+                        }
+                        $existing->fill($attrs);
+                        $existing->save();
+                    } else {
+                        $createdProd = BagProduction::create(array_merge(['sync_id' => $syncId], $attrs));
+                        $existingProductions[$syncId] = $createdProd;
+                    }
                     $processed++;
                 }
             }
 
             // 7. Traslados de Materia Prima
-            if (!empty($payload['transfers'])) {
+            if ($hasTransfers) {
+                $trSyncIds = array_values(array_filter(array_map(fn ($t) => $t['sync_id'] ?? null, $payload['transfers'])));
+                $existingTransfers = $this->fetchModelsBySyncIdMap(RawMaterialTransfer::class, $trSyncIds);
+
                 foreach ($payload['transfers'] as $trData) {
                     if (empty($trData['sync_id'])) continue;
-                    $trMat = RawMaterial::where('code', $trData['raw_material_code'])->first();
-                    $trUser = !empty($trData['transferred_by_email']) ? User::where('email', $trData['transferred_by_email'])->first() : null;
+                    $syncId = (string) $trData['sync_id'];
+                    $trMat = $rawMaterialsByCode[$trData['raw_material_code'] ?? ''] ?? null;
+                    if (!$trMat) continue;
 
-                    if ($trMat) {
-                        RawMaterialTransfer::updateOrCreate(
-                            ['sync_id' => $trData['sync_id']],
-                            [
-                                'raw_material_id'   => $trMat->id,
-                                'from_warehouse'    => $trData['from_warehouse'] ?? 'principal',
-                                'to_warehouse'      => $trData['to_warehouse'] ?? 'planta',
-                                'sacos_transferred' => (float)($trData['sacos_transferred'] ?? 0),
-                                'weight_kg'         => (float)($trData['weight_kg'] ?? 0),
-                                'transferred_by'    => !empty($trData['transferred_by_email']) ? $this->resolveUserId($trData['transferred_by_email']) : null,
-                                'transferred_at'    => $trData['transferred_at'] ? Carbon::parse($trData['transferred_at']) : now(),
-                                'notes'             => $trData['notes'] ?? null,
-                            ]
-                        );
-                        $processed++;
+                    $existingTr = $existingTransfers[$syncId] ?? null;
+                    $transferredAt = !empty($trData['transferred_at'])
+                        ? $this->parseLocalTimestamp($trData['transferred_at'])
+                        : ($existingTr && $existingTr->transferred_at ? $existingTr->transferred_at->copy() : now());
+
+                    $attrs = [
+                        'raw_material_id'   => $trMat->id,
+                        'from_warehouse'    => $trData['from_warehouse'] ?? 'principal',
+                        'to_warehouse'      => $trData['to_warehouse'] ?? 'planta',
+                        'sacos_transferred' => (float) ($trData['sacos_transferred'] ?? 0),
+                        'weight_kg'         => (float) ($trData['weight_kg'] ?? 0),
+                        'transferred_by'    => !empty($trData['transferred_by_email']) ? $this->resolveUserId($trData['transferred_by_email']) : null,
+                        'transferred_at'    => $transferredAt ?: now(),
+                        'notes'             => $trData['notes'] ?? null,
+                    ];
+
+                    if ($existingTr) {
+                        if (!$this->transferAttributesChanged($existingTr, $attrs)) {
+                            continue;
+                        }
+                        $existingTr->fill($attrs);
+                        $existingTr->save();
+                    } else {
+                        $createdTr = RawMaterialTransfer::create(array_merge(['sync_id' => $syncId], $attrs));
+                        $existingTransfers[$syncId] = $createdTr;
                     }
+                    $processed++;
                 }
             }
 
             // 8. Arqueos y Balances de Masa Semanal de Materia Prima
-            if (!empty($payload['audits']) && Schema::hasTable('raw_material_audits')) {
+            if ($hasAudits && Schema::hasTable('raw_material_audits')) {
+                $auditSyncIds = array_values(array_filter(array_map(fn ($a) => $a['sync_id'] ?? null, $payload['audits'])));
+                $existingAudits = $this->fetchModelsBySyncIdMap(RawMaterialAudit::class, $auditSyncIds);
+
                 foreach ($payload['audits'] as $aData) {
                     if (empty($aData['sync_id'])) continue;
-                    RawMaterialAudit::updateOrCreate(
-                        ['sync_id' => $aData['sync_id']],
-                        [
-                            'audit_date'              => $aData['audit_date'] ?? now()->toDateString(),
-                            'period_start'            => $aData['period_start'] ?? now()->subDays(7)->toDateString(),
-                            'period_end'              => $aData['period_end'] ?? now()->toDateString(),
-                            'initial_plant_kg'        => (float)($aData['initial_plant_kg'] ?? 0),
-                            'transferred_to_plant_kg' => (float)($aData['transferred_to_plant_kg'] ?? 0),
-                            'final_counted_plant_kg'  => (float)($aData['final_counted_plant_kg'] ?? 0),
-                            'consumed_kg'             => (float)($aData['consumed_kg'] ?? 0),
-                            'good_production_kg'      => (float)($aData['good_production_kg'] ?? 0),
-                            'waste_purga_kg'          => (float)($aData['waste_purga_kg'] ?? 0),
-                            'variance_kg'             => (float)($aData['variance_kg'] ?? 0),
-                            'variance_percentage'     => (float)($aData['variance_percentage'] ?? 0),
-                            'status'                  => $aData['status'] ?? 'approved',
-                            'audited_by'              => !empty($aData['audited_by_email']) ? $this->resolveUserId($aData['audited_by_email']) : null,
-                            'notes'                   => $aData['notes'] ?? null,
-                        ]
-                    );
+                    $syncId = (string) $aData['sync_id'];
+                    $attrs = [
+                        'audit_date'              => $aData['audit_date'] ?? now()->toDateString(),
+                        'period_start'            => $aData['period_start'] ?? now()->subDays(7)->toDateString(),
+                        'period_end'              => $aData['period_end'] ?? now()->toDateString(),
+                        'initial_plant_kg'        => (float) ($aData['initial_plant_kg'] ?? 0),
+                        'transferred_to_plant_kg' => (float) ($aData['transferred_to_plant_kg'] ?? 0),
+                        'final_counted_plant_kg'  => (float) ($aData['final_counted_plant_kg'] ?? 0),
+                        'consumed_kg'             => (float) ($aData['consumed_kg'] ?? 0),
+                        'good_production_kg'      => (float) ($aData['good_production_kg'] ?? 0),
+                        'waste_purga_kg'          => (float) ($aData['waste_purga_kg'] ?? 0),
+                        'variance_kg'             => (float) ($aData['variance_kg'] ?? 0),
+                        'variance_percentage'     => (float) ($aData['variance_percentage'] ?? 0),
+                        'status'                  => $aData['status'] ?? 'approved',
+                        'audited_by'              => !empty($aData['audited_by_email']) ? $this->resolveUserId($aData['audited_by_email']) : null,
+                        'notes'                   => $aData['notes'] ?? null,
+                    ];
+
+                    $existingAudit = $existingAudits[$syncId] ?? null;
+                    if ($existingAudit) {
+                        if (!$this->auditAttributesChanged($existingAudit, $attrs)) {
+                            continue;
+                        }
+                        $existingAudit->fill($attrs);
+                        $existingAudit->save();
+                    } else {
+                        $createdAudit = RawMaterialAudit::create(array_merge(['sync_id' => $syncId], $attrs));
+                        $existingAudits[$syncId] = $createdAudit;
+                    }
                     $processed++;
                 }
             }
 
             // 9. Costos Generales de Fábrica y Precio $/kg de Resina
-            if (!empty($payload['cost_settings']) && Schema::hasTable('bag_cost_settings')) {
+            if ($hasCostSettings && Schema::hasTable('bag_cost_settings')) {
                 $csData = $payload['cost_settings'];
                 $settings = BagCostSetting::getSettings();
-                $settings->update([
-                    'resin_price_per_kg'   => (float)($csData['resin_price_per_kg'] ?? $settings->resin_price_per_kg),
-                    'shift_fixed_cost'     => (float)($csData['shift_fixed_cost'] ?? $settings->shift_fixed_cost),
-                    'daily_profit_target'  => (float)($csData['daily_profit_target'] ?? $settings->daily_profit_target),
-                    'margin_40_multiplier' => (float)($csData['margin_40_multiplier'] ?? $settings->margin_40_multiplier),
-                    'margin_45_multiplier' => (float)($csData['margin_45_multiplier'] ?? $settings->margin_45_multiplier),
-                    'margin_50_multiplier' => (float)($csData['margin_50_multiplier'] ?? $settings->margin_50_multiplier),
-                    'margin_60_multiplier' => (float)($csData['margin_60_multiplier'] ?? $settings->margin_60_multiplier),
-                    'tier1_multiplier'     => (float)($csData['tier1_multiplier'] ?? $settings->tier1_multiplier),
-                    'tier2_multiplier'     => (float)($csData['tier2_multiplier'] ?? $settings->tier2_multiplier),
-                    'tier3_multiplier'     => (float)($csData['tier3_multiplier'] ?? $settings->tier3_multiplier),
-                ]);
-                $processed++;
+                $costAttrs = [
+                    'resin_price_per_kg'   => (float) ($csData['resin_price_per_kg'] ?? $settings->resin_price_per_kg),
+                    'shift_fixed_cost'     => (float) ($csData['shift_fixed_cost'] ?? $settings->shift_fixed_cost),
+                    'daily_profit_target'  => (float) ($csData['daily_profit_target'] ?? $settings->daily_profit_target),
+                    'margin_40_multiplier' => (float) ($csData['margin_40_multiplier'] ?? $settings->margin_40_multiplier),
+                    'margin_45_multiplier' => (float) ($csData['margin_45_multiplier'] ?? $settings->margin_45_multiplier),
+                    'margin_50_multiplier' => (float) ($csData['margin_50_multiplier'] ?? $settings->margin_50_multiplier),
+                    'margin_60_multiplier' => (float) ($csData['margin_60_multiplier'] ?? $settings->margin_60_multiplier),
+                    'tier1_multiplier'     => (float) ($csData['tier1_multiplier'] ?? $settings->tier1_multiplier),
+                    'tier2_multiplier'     => (float) ($csData['tier2_multiplier'] ?? $settings->tier2_multiplier),
+                    'tier3_multiplier'     => (float) ($csData['tier3_multiplier'] ?? $settings->tier3_multiplier),
+                ];
+
+                if ($this->floatFieldsDiffer($settings, $costAttrs, array_keys($costAttrs), 0.00005)) {
+                    $settings->update($costAttrs);
+                    $processed++;
+                }
             }
 
             DB::commit();
@@ -963,28 +1296,21 @@ class CloudSyncService
             DB::rollBack();
             Log::error('Error al importar deltas en CloudSyncService: ' . $e->getMessage());
             throw $e;
+        } finally {
+            $this->importUserIdsByEmail = null;
+            $this->importFallbackUserId = null;
+            $this->importMachineIdsByCode = null;
+            $this->importFallbackMachineId = null;
+            $this->importProductIdsBySku = null;
+            $this->importFallbackProductId = null;
         }
 
         return $processed;
     }
 
-    /**
-     * Sube los deltas locales al VPS
-     */
-    public function pushDeltas(?Carbon $since = null): array
+    public function countPayloadItems(array $payload): int
     {
-        if (!$this->isConfigured()) {
-            return [
-                'pushed'  => 0,
-                'skipped' => true,
-                'message' => 'Sincronización con VPS no configurada (CLOUD_SYNC_URL / CLOUD_SYNC_TOKEN).',
-            ];
-        }
-
-        $cursor = $since ?: $this->getLastPushCursor();
-        $effectiveSince = $cursor ? $cursor->copy()->subSeconds(5) : null;
-        $payload = $this->exportDeltas($effectiveSince);
-        $totalItems = count($payload['machines'] ?? [])
+        return count($payload['machines'] ?? [])
             + count($payload['shifts'] ?? [])
             + count($payload['productions'] ?? [])
             + count($payload['raw_materials'] ?? [])
@@ -996,32 +1322,153 @@ class CloudSyncService
             + count($payload['deletions'] ?? [])
             + (!empty($payload['cost_settings']) ? 1 : 0)
             + count($payload['users'] ?? []);
+    }
+
+    /**
+     * Divide un payload grande en lotes ordenados por dependencias FK
+     * para evitar timeouts HTTP cuando existen miles de registros históricos.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function buildPushChunks(array $payload, int $chunkSize = self::PUSH_CHUNK_SIZE): array
+    {
+        $chunkSize = max(1, $chunkSize);
+        $totalItems = $this->countPayloadItems($payload);
+        if ($totalItems === 0) {
+            return [];
+        }
+
+        if ($totalItems <= $chunkSize) {
+            return [$payload];
+        }
+
+        $chunks = [];
+        $currentChunk = [];
+        $currentCount = 0;
+
+        $flush = function () use (&$chunks, &$currentChunk, &$currentCount): void {
+            if ($currentCount > 0 && !empty($currentChunk)) {
+                $chunks[] = $currentChunk;
+            }
+            $currentChunk = [];
+            $currentCount = 0;
+        };
+
+        $appendKeySlice = function (string $key, array $items) use (&$currentChunk, &$currentCount, $chunkSize, $flush): void {
+            if (empty($items)) {
+                return;
+            }
+            foreach (array_chunk($items, $chunkSize) as $slice) {
+                $sliceLen = count($slice);
+                if ($currentCount > 0 && ($currentCount + $sliceLen) > $chunkSize) {
+                    $flush();
+                }
+                if (!isset($currentChunk[$key])) {
+                    $currentChunk[$key] = [];
+                }
+                foreach ($slice as $row) {
+                    $currentChunk[$key][] = $row;
+                }
+                $currentCount += $sliceLen;
+                if ($currentCount >= $chunkSize) {
+                    $flush();
+                }
+            }
+        };
+
+        // 1. Primer lote(s) livianos: catálogos, fórmulas (antes que productos), costos y eliminaciones
+        foreach (['deletions', 'users', 'machines', 'raw_materials', 'stocks', 'formulas'] as $key) {
+            if (!empty($payload[$key]) && is_array($payload[$key])) {
+                $appendKeySlice($key, $payload[$key]);
+            }
+        }
+
+        if (!empty($payload['cost_settings']) && is_array($payload['cost_settings'])) {
+            if ($currentCount >= $chunkSize) {
+                $flush();
+            }
+            $currentChunk['cost_settings'] = $payload['cost_settings'];
+            $currentCount += 1;
+            if ($currentCount >= $chunkSize) {
+                $flush();
+            }
+        }
+
+        if (!empty($payload['products']) && is_array($payload['products'])) {
+            $appendKeySlice('products', $payload['products']);
+        }
+
+        $flush();
+
+        // 2. Lotes transaccionales pesados en orden estricto (shifts siempre antes que productions)
+        foreach (['shifts', 'productions', 'transfers', 'audits'] as $key) {
+            if (!empty($payload[$key]) && is_array($payload[$key])) {
+                $appendKeySlice($key, $payload[$key]);
+                $flush();
+            }
+        }
+
+        $flush();
+
+        return $chunks;
+    }
+
+    /**
+     * Sube los deltas locales al VPS en lotes ordenados con tolerancia a cargas masivas
+     */
+    public function pushDeltas(?Carbon $since = null, int $chunkSize = self::PUSH_CHUNK_SIZE): array
+    {
+        if (!$this->isConfigured()) {
+            return [
+                'pushed'  => 0,
+                'chunks'  => 0,
+                'skipped' => true,
+                'message' => 'Sincronización con VPS no configurada (CLOUD_SYNC_URL / CLOUD_SYNC_TOKEN).',
+            ];
+        }
+
+        $syncStartedAt = now()->utc()->toIso8601String();
+        $cursor = $since ?: $this->getLastPushCursor();
+        $effectiveSince = $cursor ? $cursor->copy()->subSeconds(5) : null;
+        $payload = $this->exportDeltas($effectiveSince);
+        $totalItems = $this->countPayloadItems($payload);
 
         if ($totalItems === 0) {
-            CloudSyncState::setValue('cloud_sync_last_pushed_at', now()->utc()->toIso8601String());
-            return ['pushed' => 0, 'message' => 'No hay registros locales pendientes por subir.'];
+            CloudSyncState::setValue('cloud_sync_last_pushed_at', $syncStartedAt);
+            return [
+                'pushed'  => 0,
+                'chunks'  => 0,
+                'message' => 'No hay registros locales pendientes por subir.',
+            ];
         }
 
-        $response = Http::connectTimeout(3)
-            ->timeout(25)
-            ->withHeaders([
-                'X-Sync-Token' => $this->syncToken,
-                'Accept'       => 'application/json',
-            ])
-            ->post("{$this->cloudUrl}/api/cloud-sync/push", [
-                'node_role' => $this->nodeRole,
-                'payload'   => $payload,
-            ]);
+        $chunks = $this->buildPushChunks($payload, $chunkSize);
+        $totalChunks = count($chunks);
 
-        if (!$response->successful()) {
-            throw new \Exception('El VPS rechazó el envío de registros: ' . $response->body());
+        foreach ($chunks as $idx => $chunkPayload) {
+            $chunkNum = $idx + 1;
+            $response = Http::connectTimeout(5)
+                ->timeout(self::BULK_HTTP_TIMEOUT_SECONDS)
+                ->withHeaders([
+                    'X-Sync-Token' => $this->syncToken,
+                    'Accept'       => 'application/json',
+                ])
+                ->post("{$this->cloudUrl}/api/cloud-sync/push", [
+                    'node_role' => $this->nodeRole,
+                    'payload'   => $chunkPayload,
+                ]);
+
+            if (!$response->successful()) {
+                throw new \Exception("El VPS rechazó el lote {$chunkNum}/{$totalChunks}: " . $response->body());
+            }
         }
 
-        CloudSyncState::setValue('cloud_sync_last_pushed_at', now()->utc()->toIso8601String());
+        CloudSyncState::setValue('cloud_sync_last_pushed_at', $syncStartedAt);
 
         return [
             'pushed'  => $totalItems,
-            'message' => "Se subieron {$totalItems} registros al VPS con éxito.",
+            'chunks'  => $totalChunks,
+            'message' => "Se subieron {$totalItems} registros al VPS en {$totalChunks} lote(s) con éxito.",
         ];
     }
 
@@ -1045,8 +1492,8 @@ class CloudSyncService
             $querySince = $lastPull ? $lastPull->copy()->subSeconds(60) : null;
         }
 
-        $response = Http::connectTimeout(3)
-            ->timeout(25)
+        $response = Http::connectTimeout(5)
+            ->timeout(self::BULK_HTTP_TIMEOUT_SECONDS)
             ->withHeaders([
                 'X-Sync-Token' => $this->syncToken,
                 'Accept'       => 'application/json',
@@ -1221,16 +1668,28 @@ class CloudSyncService
 
         $recordsPushed = 0;
         $recordsPulled = 0;
+        $pushError = null;
+        $pullError = null;
 
+        // 1. Subida (Push) aislada: una falla aquí NO debe bloquear la descarga del catálogo
         try {
-            // 1. Subida (Push)
             $pushRes = $this->pushDeltas();
-            $recordsPushed = $pushRes['pushed'];
+            $recordsPushed = (int) ($pushRes['pushed'] ?? 0);
+        } catch (\Throwable $e) {
+            $pushError = $e->getMessage();
+            Log::warning('CloudSync pushDeltas falló (continuando con pullDeltas): ' . $pushError);
+        }
 
-            // 2. Bajada (Pull)
+        // 2. Bajada (Pull) siempre se ejecuta aunque pushDeltas falle o haga timeout
+        try {
             $pullRes = $this->pullDeltas(null, $forceFull);
-            $recordsPulled = $pullRes['pulled'];
+            $recordsPulled = (int) ($pullRes['pulled'] ?? 0);
+        } catch (\Throwable $e) {
+            $pullError = $e->getMessage();
+            Log::warning('CloudSync pullDeltas falló: ' . $pullError);
+        }
 
+        if ($pushError === null && $pullError === null) {
             CloudSyncLog::create([
                 'node_role'      => $this->nodeRole,
                 'direction'      => 'both',
@@ -1242,26 +1701,46 @@ class CloudSyncService
 
             return [
                 'success'        => true,
+                'partial'        => false,
                 'records_pushed' => $recordsPushed,
                 'records_pulled' => $recordsPulled,
+                'push_error'     => null,
+                'pull_error'     => null,
                 'message'        => "Sincronización completada: {$recordsPushed} subidos, {$recordsPulled} bajados.",
             ];
-        } catch (\Exception $e) {
-            CloudSyncLog::create([
-                'node_role'      => $this->nodeRole,
-                'direction'      => 'both',
-                'status'         => 'failed',
-                'records_pushed' => $recordsPushed,
-                'records_pulled' => $recordsPulled,
-                'error_message'  => $e->getMessage(),
-                'synced_at'      => now(),
-            ]);
-
-            return [
-                'success' => false,
-                'message' => 'Error durante la sincronización: ' . $e->getMessage(),
-            ];
         }
+
+        $isPartial = ($pushError === null) !== ($pullError === null);
+        $errorParts = [];
+        if ($pushError !== null) {
+            $errorParts[] = 'Push: ' . $pushError;
+        }
+        if ($pullError !== null) {
+            $errorParts[] = 'Pull: ' . $pullError;
+        }
+        $combinedError = implode(' | ', $errorParts);
+
+        CloudSyncLog::create([
+            'node_role'      => $this->nodeRole,
+            'direction'      => 'both',
+            'status'         => $isPartial ? 'partial' : 'failed',
+            'records_pushed' => $recordsPushed,
+            'records_pulled' => $recordsPulled,
+            'error_message'  => $combinedError,
+            'synced_at'      => now(),
+        ]);
+
+        return [
+            'success'        => false,
+            'partial'        => $isPartial,
+            'records_pushed' => $recordsPushed,
+            'records_pulled' => $recordsPulled,
+            'push_error'     => $pushError,
+            'pull_error'     => $pullError,
+            'message'        => $isPartial
+                ? "Sincronización parcial ({$recordsPushed} subidos, {$recordsPulled} bajados): {$combinedError}"
+                : "Error durante la sincronización: {$combinedError}",
+        ];
     }
 
     protected function parseUtc(string $value): ?Carbon
@@ -1307,12 +1786,18 @@ class CloudSyncService
         $model->save();
     }
 
-    protected function mapProductPayloadToAttributes(array $prodData, ?BagProduct $existing = null): array
+    protected function mapProductPayloadToAttributes(array $prodData, ?BagProduct $existing = null, ?array $formulaIdsByCode = null): array
     {
         $formulaId = $existing ? $existing->production_formula_id : null;
         if (array_key_exists('formula_code', $prodData)) {
             $fCode = trim((string) ($prodData['formula_code'] ?? ''));
-            $formulaId = $fCode !== '' ? ProductionFormula::where('code', $fCode)->value('id') : null;
+            if ($fCode === '') {
+                $formulaId = null;
+            } elseif ($formulaIdsByCode !== null) {
+                $formulaId = $formulaIdsByCode[$fCode] ?? null;
+            } else {
+                $formulaId = ProductionFormula::where('code', $fCode)->value('id');
+            }
         } elseif (array_key_exists('production_formula_id', $prodData)) {
             $formulaId = $prodData['production_formula_id'] ? (int) $prodData['production_formula_id'] : null;
         }
@@ -1504,12 +1989,270 @@ class CloudSyncService
     }
 
     /**
+     * @param  class-string<\Illuminate\Database\Eloquent\Model>  $modelClass
+     * @param  array<int, string>  $syncIds
+     * @return array<string, \Illuminate\Database\Eloquent\Model>
+     */
+    protected function fetchModelsBySyncIdMap(string $modelClass, array $syncIds): array
+    {
+        $uniqueIds = array_values(array_unique(array_filter($syncIds, fn ($id) => is_string($id) && $id !== '')));
+        if (empty($uniqueIds)) {
+            return [];
+        }
+
+        $map = [];
+        foreach (array_chunk($uniqueIds, 500) as $chunk) {
+            foreach ($modelClass::whereIn('sync_id', $chunk)->get() as $model) {
+                $map[(string) $model->sync_id] = $model;
+            }
+        }
+
+        return $map;
+    }
+
+    protected function parseLocalTimestamp(?string $value): ?Carbon
+    {
+        if (empty($value)) {
+            return null;
+        }
+
+        try {
+            return Carbon::parse($value)->timezone(config('app.timezone'));
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    protected function timestampsDiffer(?Carbon $curTs, mixed $newTs): bool
+    {
+        $newCarbon = $newTs instanceof Carbon ? $newTs : null;
+        if (($curTs === null) !== ($newCarbon === null)) {
+            return true;
+        }
+        if ($curTs !== null && $curTs->copy()->utc()->timestamp !== $newCarbon->copy()->utc()->timestamp) {
+            return true;
+        }
+
+        return false;
+    }
+
+    protected function floatFieldsDiffer(\Illuminate\Database\Eloquent\Model $model, array $attrs, array $floatKeys, float $tolerance = 0.0001): bool
+    {
+        foreach ($floatKeys as $key) {
+            if (!array_key_exists($key, $attrs)) {
+                continue;
+            }
+            if (abs((float) ($model->$key ?? 0) - (float) $attrs[$key]) > $tolerance) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    protected function userAttributesChanged(User $existing, array $attrs): bool
+    {
+        if ((string) ($existing->name ?? '') !== (string) ($attrs['name'] ?? '')) {
+            return true;
+        }
+        if ((string) ($existing->phone ?? '') !== (string) ($attrs['phone'] ?? '')) {
+            return true;
+        }
+        if ((string) ($existing->profile ?? '') !== (string) ($attrs['profile'] ?? '')) {
+            return true;
+        }
+        if (abs((float) ($existing->weekly_salary ?? 0) - (float) ($attrs['weekly_salary'] ?? 0)) > 0.00005) {
+            return true;
+        }
+        if ((int) ($existing->work_days_per_week ?? 0) !== (int) ($attrs['work_days_per_week'] ?? 0)) {
+            return true;
+        }
+        if ((bool) $existing->pay_partial_packages !== (bool) ($attrs['pay_partial_packages'] ?? false)) {
+            return true;
+        }
+        if (array_key_exists('password', $attrs) && (string) ($existing->getRawOriginal('password') ?? '') !== (string) $attrs['password']) {
+            return true;
+        }
+        if (array_key_exists('status', $attrs) && (string) ($existing->status ?? '') !== (string) $attrs['status']) {
+            return true;
+        }
+        if (array_key_exists('role', $attrs) && (string) ($existing->role ?? '') !== (string) $attrs['role']) {
+            return true;
+        }
+
+        return false;
+    }
+
+    protected function shiftAttributesChanged(BagShift $existing, array $attrs): bool
+    {
+        if (
+            (int) $existing->user_id !== (int) $attrs['user_id']
+            || (int) $existing->machine_id !== (int) $attrs['machine_id']
+            || (string) ($existing->shift_type ?? '') !== (string) $attrs['shift_type']
+            || (string) ($existing->status ?? '') !== (string) $attrs['status']
+            || (string) ($existing->notes ?? '') !== (string) ($attrs['notes'] ?? '')
+        ) {
+            return true;
+        }
+
+        if ($this->timestampsDiffer($existing->start_time, $attrs['start_time'])) {
+            return true;
+        }
+        if ($this->timestampsDiffer($existing->end_time, $attrs['end_time'])) {
+            return true;
+        }
+
+        return $this->floatFieldsDiffer($existing, $attrs, ['total_packages', 'total_weight'], 0.0001);
+    }
+
+    protected function normalizeMetadataArray(mixed $value): array
+    {
+        if (!is_array($value) || empty($value)) {
+            return [];
+        }
+
+        $normalize = function (array $arr) use (&$normalize): array {
+            $isList = array_is_list($arr);
+            foreach ($arr as $k => $v) {
+                if (is_array($v)) {
+                    $arr[$k] = $normalize($v);
+                } elseif (is_float($v) || is_int($v)) {
+                    $arr[$k] = (string) round((float) $v, 6);
+                }
+            }
+            if (!$isList) {
+                ksort($arr);
+            }
+
+            return $arr;
+        };
+
+        return $normalize($value);
+    }
+
+    protected function productionAttributesChanged(BagProduction $existing, array $attrs): bool
+    {
+        foreach (['bag_shift_id', 'product_id', 'machine_id', 'user_id'] as $intKey) {
+            if ((int) $existing->$intKey !== (int) $attrs[$intKey]) {
+                return true;
+            }
+        }
+
+        $curForm = $existing->production_formula_id !== null ? (int) $existing->production_formula_id : null;
+        $newForm = $attrs['production_formula_id'] !== null ? (int) $attrs['production_formula_id'] : null;
+        if ($curForm !== $newForm) {
+            return true;
+        }
+
+        foreach (['is_waste_record', 'is_printed', 'is_package_completed'] as $boolKey) {
+            if ((bool) $existing->$boolKey !== (bool) $attrs[$boolKey]) {
+                return true;
+            }
+        }
+
+        foreach (['status', 'weight_quality_grade', 'qr_code'] as $strKey) {
+            if ((string) ($existing->$strKey ?? '') !== (string) ($attrs[$strKey] ?? '')) {
+                return true;
+            }
+        }
+
+        if ($this->timestampsDiffer($existing->recorded_at, $attrs['recorded_at'])) {
+            return true;
+        }
+
+        $floatKeys = [
+            'quantity', 'weight', 'original_weight', 'waste_weight_kg',
+            'weight_deviation_percent', 'completed_packages_count', 'fractional_units',
+            'labor_earned_amount', 'labor_retained_amount',
+        ];
+        if ($this->floatFieldsDiffer($existing, $attrs, $floatKeys, 0.0001)) {
+            return true;
+        }
+
+        if ($this->normalizeMetadataArray($existing->metadata) !== $this->normalizeMetadataArray($attrs['metadata'])) {
+            return true;
+        }
+
+        return false;
+    }
+
+    protected function transferAttributesChanged(RawMaterialTransfer $existing, array $attrs): bool
+    {
+        if (
+            (int) $existing->raw_material_id !== (int) $attrs['raw_material_id']
+            || (string) ($existing->from_warehouse ?? '') !== (string) $attrs['from_warehouse']
+            || (string) ($existing->to_warehouse ?? '') !== (string) $attrs['to_warehouse']
+            || ($existing->transferred_by !== null ? (int) $existing->transferred_by : null) !== ($attrs['transferred_by'] !== null ? (int) $attrs['transferred_by'] : null)
+            || (string) ($existing->notes ?? '') !== (string) ($attrs['notes'] ?? '')
+        ) {
+            return true;
+        }
+
+        if ($this->timestampsDiffer($existing->transferred_at, $attrs['transferred_at'])) {
+            return true;
+        }
+
+        return $this->floatFieldsDiffer($existing, $attrs, ['sacos_transferred', 'weight_kg'], 0.0001);
+    }
+
+    protected function auditAttributesChanged(RawMaterialAudit $existing, array $attrs): bool
+    {
+        $curAuditDate = $existing->audit_date ? Carbon::parse($existing->audit_date)->format('Y-m-d') : null;
+        $curStart = $existing->period_start ? Carbon::parse($existing->period_start)->format('Y-m-d') : null;
+        $curEnd = $existing->period_end ? Carbon::parse($existing->period_end)->format('Y-m-d') : null;
+
+        if (
+            $curAuditDate !== (string) $attrs['audit_date']
+            || $curStart !== (string) $attrs['period_start']
+            || $curEnd !== (string) $attrs['period_end']
+            || (string) ($existing->status ?? '') !== (string) $attrs['status']
+            || ($existing->audited_by !== null ? (int) $existing->audited_by : null) !== ($attrs['audited_by'] !== null ? (int) $attrs['audited_by'] : null)
+            || (string) ($existing->notes ?? '') !== (string) ($attrs['notes'] ?? '')
+        ) {
+            return true;
+        }
+
+        $floatKeys = [
+            'initial_plant_kg', 'transferred_to_plant_kg', 'final_counted_plant_kg',
+            'consumed_kg', 'good_production_kg', 'waste_purga_kg',
+            'variance_kg', 'variance_percentage',
+        ];
+
+        return $this->floatFieldsDiffer($existing, $attrs, $floatKeys, 0.0001);
+    }
+
+    /**
      * Resuelve de forma segura el ID de usuario o genera uno por defecto para evitar fallas por FK
      */
     protected function resolveUserId(?string $email): int
     {
-        if (!empty($email)) {
-            $user = User::where('email', $email)->first();
+        $emailKey = strtolower(trim((string) ($email ?? '')));
+
+        if ($this->importUserIdsByEmail !== null) {
+            if ($emailKey !== '' && isset($this->importUserIdsByEmail[$emailKey])) {
+                return $this->importUserIdsByEmail[$emailKey];
+            }
+            if ($this->importFallbackUserId !== null) {
+                return $this->importFallbackUserId;
+            }
+            $fallback = User::first();
+            if (!$fallback) {
+                $fallback = User::create([
+                    'name'     => 'Operario Fábrica',
+                    'email'    => trim((string) ($email ?: 'operario@plasticosmyf.com')),
+                    'password' => bcrypt('password123'),
+                ]);
+            }
+            $fbKey = strtolower(trim((string) $fallback->email));
+            if ($fbKey !== '') {
+                $this->importUserIdsByEmail[$fbKey] = (int) $fallback->id;
+            }
+            $this->importFallbackUserId = (int) $fallback->id;
+            return $this->importFallbackUserId;
+        }
+
+        if ($emailKey !== '') {
+            $user = User::where('email', trim((string) $email))->first();
             if ($user) {
                 return $user->id;
             }
@@ -1532,12 +2275,43 @@ class CloudSyncService
      */
     protected function resolveMachineId(?string $code): int
     {
-        if (!empty($code)) {
-            $machine = BagMachine::where('code', $code)->first();
+        $codeStr = trim((string) ($code ?? ''));
+
+        if ($this->importMachineIdsByCode !== null) {
+            if ($codeStr !== '') {
+                if (isset($this->importMachineIdsByCode[$codeStr])) {
+                    return $this->importMachineIdsByCode[$codeStr];
+                }
+                $machine = BagMachine::create([
+                    'name'      => 'Máquina ' . $codeStr,
+                    'code'      => $codeStr,
+                    'type'      => 'selladora',
+                    'is_active' => true,
+                ]);
+                $this->importMachineIdsByCode[$codeStr] = (int) $machine->id;
+                $this->importFallbackMachineId ??= (int) $machine->id;
+                return (int) $machine->id;
+            }
+            if ($this->importFallbackMachineId !== null) {
+                return $this->importFallbackMachineId;
+            }
+            $fallback = BagMachine::first() ?: BagMachine::create([
+                'name'      => 'Máquina M01',
+                'code'      => 'M01',
+                'type'      => 'selladora',
+                'is_active' => true,
+            ]);
+            $this->importMachineIdsByCode[$fallback->code] = (int) $fallback->id;
+            $this->importFallbackMachineId = (int) $fallback->id;
+            return $this->importFallbackMachineId;
+        }
+
+        if ($codeStr !== '') {
+            $machine = BagMachine::where('code', $codeStr)->first();
             if (!$machine) {
                 $machine = BagMachine::create([
-                    'name'      => 'Máquina ' . $code,
-                    'code'      => $code,
+                    'name'      => 'Máquina ' . $codeStr,
+                    'code'      => $codeStr,
                     'type'      => 'selladora',
                     'is_active' => true,
                 ]);
@@ -1563,8 +2337,39 @@ class CloudSyncService
      */
     protected function resolveProductId(?string $sku): int
     {
-        if (!empty($sku)) {
-            $product = BagProduct::where('sku', $sku)->first();
+        $upperSku = strtoupper(trim((string) ($sku ?? '')));
+
+        if ($this->importProductIdsBySku !== null) {
+            if ($upperSku !== '' && isset($this->importProductIdsBySku[$upperSku])) {
+                return $this->importProductIdsBySku[$upperSku];
+            }
+            if ($this->importFallbackProductId !== null) {
+                return $this->importFallbackProductId;
+            }
+            $fallback = BagProduct::first() ?: BagProduct::create([
+                'sku'              => $upperSku ?: 'PROD-GEN',
+                'name'             => 'Bolsa Estándar',
+                'category'         => 'General',
+                'material_type'    => 'Baja Densidad',
+                'width_inch'       => 10,
+                'length_inch'      => 15,
+                'gauge_caliber'    => 1,
+                'unit_weight_kg'   => 0.01,
+                'millar_per_bulto' => 1,
+                'price'            => 1,
+                'cost'             => 0.5,
+                'is_active'        => true,
+            ]);
+            $fbSku = strtoupper(trim((string) $fallback->sku));
+            if ($fbSku !== '') {
+                $this->importProductIdsBySku[$fbSku] = (int) $fallback->id;
+            }
+            $this->importFallbackProductId = (int) $fallback->id;
+            return $this->importFallbackProductId;
+        }
+
+        if ($upperSku !== '') {
+            $product = BagProduct::where('sku', $upperSku)->first();
             if ($product) {
                 return $product->id;
             }
@@ -1573,7 +2378,7 @@ class CloudSyncService
         $fallback = BagProduct::first();
         if (!$fallback) {
             $fallback = BagProduct::create([
-                'sku'                    => $sku ?: 'PROD-GEN',
+                'sku'                    => $upperSku ?: 'PROD-GEN',
                 'name'                   => 'Bolsa Estándar',
                 'category'               => 'General',
                 'material_type'          => 'Baja Densidad',

@@ -3284,7 +3284,7 @@ class BagFactoryWebController extends Controller
             ]);
         }
 
-        $lock = Cache::lock('cloud_sync_tick_lock', 25);
+        $lock = Cache::lock('cloud_sync_tick_lock', 90);
         if (!$lock->get()) {
             return response()->json([
                 'success' => true,
