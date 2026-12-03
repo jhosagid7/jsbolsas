@@ -106,7 +106,7 @@ class CloudSyncService
                 ->post("{$this->cloudUrl}/api/cloud-sync/handshake", [
                     'node_role'   => $this->nodeRole,
                     'timestamp'   => now()->utc()->toIso8601String(),
-                    'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.6',
+                    'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.7',
                 ]);
 
             $latency = round((microtime(true) - $start) * 1000, 1);

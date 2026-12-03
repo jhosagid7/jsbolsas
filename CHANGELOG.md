@@ -2,6 +2,14 @@
 
 Todos los cambios notables de este proyecto se documentarán en este archivo.
 
+## [2.3.7] - 2026-12-03
+
+### Fixed
+- **Ejecución invisible del programador de tareas en Windows (`JSBolsas_CloudSync`) y resolución real de PHP CLI**:
+  - `BagFactoryWebController::getPhpBinary()`, `isValidPhpCliBinary()` y `resolvePhpBinaryPath()` ahora rechazan `httpd.exe` (devuelto por `PHP_BINARY` bajo Apache `mod_php` en Windows), `apache`, `nginx`, `php-fpm` y `php-cgi`, buscando automáticamente el ejecutable real `php.exe` / `php` CLI en `PHP_BINDIR`, `C:\laragon\bin\php\*\php.exe` o `where php` / `which php`.
+  - `BagFactoryWebController::systemUpdate()` (vía `buildHiddenSchedulerVbsContent()` / `writeHiddenSchedulerVbs()`) e `installer/setup.ps1` generan `storage\app\run_scheduler_hidden.vbs` sin BOM UTF-8 (`WshShell.Run """<php>"" artisan schedule:run", 0, False`) y registran `JSBolsas_CloudSync` mediante `wscript.exe //B` para eliminar el parpadeo de ventanas CMD cada minuto.
+  - `App\Console\Kernel::schedule()` evita `->runInBackground()` cuando `PHP_OS_FAMILY === 'Windows'` para impedir ventanas `start /b cmd` al ejecutar `artisan schedule:run`.
+
 ## [2.3.6] - 2026-12-03
 
 ### Fixed

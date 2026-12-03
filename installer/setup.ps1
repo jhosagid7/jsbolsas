@@ -180,9 +180,29 @@ if (Test-Path $phpExe) {
     Start-Process -FilePath $phpExe -ArgumentList "artisan factory:reset-tests --force" -WorkingDirectory $ProjectDir -WindowStyle Hidden -Wait
     Start-Process -FilePath $phpExe -ArgumentList "artisan optimize:clear" -WorkingDirectory $ProjectDir -WindowStyle Hidden -Wait
 
-    # Registrar tarea programada para sincronizacion automatica cada 1 minuto (best-effort)
+    # Registrar tarea programada invisible para sincronizacion automatica cada 1 minuto (best-effort)
     try {
-        $taskCmd = "`"$phpExe`" `"$ProjectDir\artisan`" schedule:run"
+        $vbsDir = Join-Path $ProjectDir "storage\app"
+        if (-not (Test-Path $vbsDir)) {
+            New-Item -ItemType Directory -Path $vbsDir -Force | Out-Null
+        }
+        $vbsPath = Join-Path $vbsDir "run_scheduler_hidden.vbs"
+        $phpExeClean = ([string]$phpExe).Trim().Trim('"').Trim("'")
+        if ([string]::IsNullOrWhiteSpace($phpExeClean)) {
+            $phpExeClean = "php"
+        }
+        $vbsPhp = $phpExeClean.Replace('"', '""')
+        $vbsDirEsc = $ProjectDir.TrimEnd('\', '/').Replace('"', '""')
+        $vbsLines = @(
+            'Set WshShell = CreateObject("WScript.Shell")',
+            ('WshShell.CurrentDirectory = "{0}"' -f $vbsDirEsc),
+            ('WshShell.Run """{0}"" artisan schedule:run", 0, False' -f $vbsPhp)
+        )
+        $vbsContent = ($vbsLines -join "`r`n") + "`r`n"
+        [System.IO.File]::WriteAllText($vbsPath, $vbsContent, [System.Text.Encoding]::Default)
+
+        $escapedVbs = $vbsPath.Replace('"', '\"')
+        $taskCmd = 'wscript.exe //B \"' + $escapedVbs + '\"'
         schtasks /create /tn "JSBolsas_CloudSync" /tr $taskCmd /sc minute /mo 1 /f 2>$null | Out-Null
     } catch {}
 }

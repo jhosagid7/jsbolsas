@@ -14,10 +14,14 @@ class Kernel extends ConsoleKernel
     {
         // Sincronización automática periódica bidireccional con el VPS en nodos satélites locales
         if (\App\Services\CloudSyncService::isEnabled()) {
-            $schedule->command('cloud:sync --direction=both')
+            $event = $schedule->command('cloud:sync --direction=both')
                 ->everyMinute()
-                ->withoutOverlapping()
-                ->runInBackground();
+                ->withoutOverlapping();
+
+            // En Windows, runInBackground() lanza `start /b cmd` abriendo consolas visibles cada minuto
+            if (PHP_OS_FAMILY !== 'Windows') {
+                $event->runInBackground();
+            }
         }
     }
 

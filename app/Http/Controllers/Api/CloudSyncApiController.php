@@ -57,7 +57,7 @@ class CloudSyncApiController extends Controller
             'success'     => true,
             'node_role'   => $this->syncService->getNodeRole(),
             'server_time' => now()->utc()->toIso8601String(),
-            'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.6',
+            'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.7',
             'message'     => 'Handshake exitoso con nodo ' . $this->syncService->getNodeRole(),
         ]);
     }

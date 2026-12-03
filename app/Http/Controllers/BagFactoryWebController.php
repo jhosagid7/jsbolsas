@@ -3391,12 +3391,15 @@ class BagFactoryWebController extends Controller
             Process::path($basePath)->run("{$phpBin} artisan view:cache");
             $outputLogs[] = "   ✓ Caché de vistas y rutas regenerada.";
 
-            // Registrar tarea programada de sincronización en Windows si aplica (best-effort)
+            // Registrar tarea programada invisible de sincronización en Windows si aplica (best-effort)
             if (PHP_OS_FAMILY === 'Windows' && $nodeRole === 'local' && !app()->runningUnitTests()) {
                 try {
-                    $taskCmd = "{$phpBin} \"{$basePath}\\artisan\" schedule:run";
+                    $phpExePath = $this->resolvePhpBinaryPath();
+                    $vbsPath = $basePath . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'run_scheduler_hidden.vbs';
+                    $this->writeHiddenSchedulerVbs($vbsPath, $phpExePath, $basePath);
+                    $taskCmd = 'wscript.exe //B \"' . str_replace('"', '\"', $vbsPath) . '\"';
                     @shell_exec("schtasks /create /tn \"JSBolsas_CloudSync\" /tr \"{$taskCmd}\" /sc minute /mo 1 /f 2>nul");
-                    $outputLogs[] = "   ✓ Tarea programada JSBolsas_CloudSync verificada.";
+                    $outputLogs[] = "   ✓ Tarea programada invisible JSBolsas_CloudSync verificada (VBS/wscript).";
                 } catch (\Throwable $e) {
                     Log::warning('No se pudo registrar tarea programada JSBolsas_CloudSync: ' . $e->getMessage());
                 }
@@ -3456,10 +3459,142 @@ class BagFactoryWebController extends Controller
 
     protected function getPhpBinary(): string
     {
-        if (defined('PHP_BINARY') && PHP_BINARY && file_exists(PHP_BINARY)) {
-            return '"' . PHP_BINARY . '"';
+        $resolved = $this->resolvePhpBinaryPath();
+        if ($resolved === 'php') {
+            return 'php';
         }
+
+        return '"' . $resolved . '"';
+    }
+
+    /**
+     * Verifica que una ruta corresponda al binario CLI de PHP y no a Apache/httpd o FPM/CGI.
+     */
+    public function isValidPhpCliBinary(?string $path): bool
+    {
+        if ($path === null) {
+            return false;
+        }
+
+        $clean = trim($path, " \t\n\r\0\x0B\"'");
+        if ($clean === '') {
+            return false;
+        }
+
+        $basename = strtolower(basename(str_replace('\\', '/', $clean)));
+        foreach (['httpd', 'apache', 'nginx', 'php-fpm', 'php-cgi'] as $forbidden) {
+            if (str_contains($basename, $forbidden)) {
+                return false;
+            }
+        }
+
+        return preg_match('/^php(\d+(\.\d+)*)?(\.exe)?$/i', $basename) === 1;
+    }
+
+    /**
+     * Resuelve la ruta absoluta al ejecutable real de PHP CLI, evitando Apache httpd.exe bajo mod_php.
+     */
+    public function resolvePhpBinaryPath(?string $candidateBinary = null, ?string $candidateBindir = null): string
+    {
+        $binary = $candidateBinary ?? (defined('PHP_BINARY') ? PHP_BINARY : null);
+        $cleanBinary = $binary !== null ? trim($binary, " \t\n\r\0\x0B\"'") : '';
+        if ($cleanBinary !== '' && $this->isValidPhpCliBinary($cleanBinary) && is_file($cleanBinary)) {
+            return $cleanBinary;
+        }
+
+        $bindir = $candidateBindir ?? (defined('PHP_BINDIR') ? PHP_BINDIR : null);
+        $cleanBindir = $bindir !== null ? rtrim(trim($bindir, " \t\n\r\0\x0B\"'"), "\\/") : '';
+        if ($cleanBindir !== '') {
+            $candidates = PHP_OS_FAMILY === 'Windows'
+                ? [$cleanBindir . DIRECTORY_SEPARATOR . 'php.exe', $cleanBindir . DIRECTORY_SEPARATOR . 'php']
+                : [$cleanBindir . DIRECTORY_SEPARATOR . 'php'];
+            foreach ($candidates as $candidate) {
+                if ($this->isValidPhpCliBinary($candidate) && is_file($candidate)) {
+                    return $candidate;
+                }
+            }
+        }
+
+        if (PHP_OS_FAMILY === 'Windows') {
+            $laragonCandidates = [];
+            $inferredRoot = dirname(base_path(), 2);
+            if ($inferredRoot !== '' && is_dir($inferredRoot . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'php')) {
+                $laragonCandidates = array_merge(
+                    $laragonCandidates,
+                    glob($inferredRoot . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'php' . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . 'php.exe') ?: []
+                );
+            }
+            $laragonCandidates = array_merge($laragonCandidates, glob('C:\\laragon\\bin\\php\\*\\php.exe') ?: []);
+            $laragonCandidates = array_values(array_unique($laragonCandidates));
+            if (!empty($laragonCandidates)) {
+                rsort($laragonCandidates, SORT_NATURAL | SORT_FLAG_CASE);
+                foreach ($laragonCandidates as $candidate) {
+                    if ($this->isValidPhpCliBinary($candidate) && is_file($candidate)) {
+                        return $candidate;
+                    }
+                }
+            }
+
+            $whereOut = @shell_exec('where php 2>nul');
+            if (is_string($whereOut) && trim($whereOut) !== '') {
+                foreach (preg_split('/\r\n|\r|\n/', trim($whereOut)) as $line) {
+                    $line = trim($line, " \t\n\r\0\x0B\"'");
+                    if ($line !== '' && $this->isValidPhpCliBinary($line) && is_file($line)) {
+                        return $line;
+                    }
+                }
+            }
+        } else {
+            foreach (['/usr/bin/php', '/usr/local/bin/php', '/bin/php'] as $candidate) {
+                if ($this->isValidPhpCliBinary($candidate) && is_file($candidate)) {
+                    return $candidate;
+                }
+            }
+
+            $whichOut = @shell_exec('which php 2>/dev/null');
+            if (is_string($whichOut) && trim($whichOut) !== '') {
+                $firstLine = trim(explode("\n", trim($whichOut))[0], " \t\n\r\0\x0B\"'");
+                if ($firstLine !== '' && $this->isValidPhpCliBinary($firstLine) && is_file($firstLine)) {
+                    return $firstLine;
+                }
+            }
+        }
+
         return 'php';
+    }
+
+    /**
+     * Genera el contenido VBScript para ejecutar `artisan schedule:run` completamente oculto (window style 0).
+     */
+    public function buildHiddenSchedulerVbsContent(string $phpBinaryPath, string $basePath): string
+    {
+        $cleanPhp = str_replace('"', '""', trim($phpBinaryPath, " \t\n\r\0\x0B\"'"));
+        if ($cleanPhp === '') {
+            $cleanPhp = 'php';
+        }
+        $cleanBase = str_replace('"', '""', rtrim(trim($basePath, " \t\n\r\0\x0B\"'"), "\\/"));
+
+        return implode("\r\n", [
+            'Set WshShell = CreateObject("WScript.Shell")',
+            'WshShell.CurrentDirectory = "' . $cleanBase . '"',
+            'WshShell.Run """' . $cleanPhp . '"" artisan schedule:run", 0, False',
+        ]) . "\r\n";
+    }
+
+    /**
+     * Escribe el script VBScript invisible para el Programador de Tareas de Windows (sin BOM UTF-8).
+     */
+    public function writeHiddenSchedulerVbs(string $vbsPath, string $phpBinaryPath, string $basePath): string
+    {
+        $dir = dirname($vbsPath);
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0755, true);
+        }
+
+        $content = $this->buildHiddenSchedulerVbsContent($phpBinaryPath, $basePath);
+        file_put_contents($vbsPath, $content);
+
+        return $vbsPath;
     }
 
     /**
