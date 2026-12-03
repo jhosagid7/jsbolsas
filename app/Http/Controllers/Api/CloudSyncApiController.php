@@ -27,7 +27,14 @@ class CloudSyncApiController extends Controller
         $incomingToken = $request->header('X-Sync-Token', $request->input('sync_token'));
         $expectedToken = $this->syncService->getSyncToken();
 
-        if (empty($incomingToken) || !hash_equals($expectedToken, (string)$incomingToken)) {
+        if ($expectedToken === '') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Token de sincronización no configurado en el servidor.',
+            ], 500);
+        }
+
+        if (empty($incomingToken) || !hash_equals($expectedToken, (string) $incomingToken)) {
             return response()->json([
                 'success' => false,
                 'message' => 'No autorizado: Token de sincronización inválido o ausente.',
@@ -49,8 +56,8 @@ class CloudSyncApiController extends Controller
         return response()->json([
             'success'     => true,
             'node_role'   => $this->syncService->getNodeRole(),
-            'server_time' => now()->toISOString(),
-            'app_version' => '2.3.2',
+            'server_time' => now()->utc()->toIso8601String(),
+            'app_version' => trim((string) @file_get_contents(base_path('version.txt'))) ?: '2.3.3',
             'message'     => 'Handshake exitoso con nodo ' . $this->syncService->getNodeRole(),
         ]);
     }
@@ -113,7 +120,7 @@ class CloudSyncApiController extends Controller
         $since = null;
         if (!empty($sinceStr)) {
             try {
-                $since = Carbon::parse($sinceStr);
+                $since = Carbon::parse($sinceStr)->timezone(config('app.timezone'));
             } catch (\Exception $e) {
                 return response()->json([
                     'success' => false,
@@ -151,7 +158,7 @@ class CloudSyncApiController extends Controller
             return response()->json([
                 'success'     => true,
                 'payload'     => $deltas,
-                'server_time' => now()->toISOString(),
+                'server_time' => now()->utc()->toIso8601String(),
             ]);
         } catch (\Exception $e) {
             Log::error('Error en CloudSyncApiController@pull: ' . $e->getMessage());

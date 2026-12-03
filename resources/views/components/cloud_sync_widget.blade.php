@@ -8,7 +8,7 @@
                         Verificando Nube...
                     </span>
                     <span class="badge bg-dark text-white-50 border border-secondary font-monospace" style="font-size: 9px;">
-                        {{ strtoupper(env('NODE_ROLE', 'LOCAL')) }}
+                        {{ strtoupper(config('services.cloud_sync.node_role', 'local')) }}
                     </span>
                 </div>
                 <small class="cloud-sync-last-text text-white-50 d-block" style="font-size: 10px;">
@@ -19,7 +19,7 @@
     </div>
 
     <div class="d-flex flex-column gap-1 pt-1 border-top border-secondary border-opacity-25">
-        @if(env('NODE_ROLE', 'local') === 'local')
+        @if(config('services.cloud_sync.node_role', 'local') === 'local')
             <button type="button" class="btn-cloud-sync-manual btn btn-outline-info btn-sm fw-bold w-100 py-1 d-flex align-items-center justify-content-center gap-1" style="font-size: 11px; border-radius: 8px;">
                 <i class="cloud-sync-icon bi bi-arrow-repeat"></i>
                 <span class="cloud-sync-btn-text">Sincronizar VPS</span>
@@ -54,11 +54,12 @@
     if (window._cloudSyncInitialized) return;
     window._cloudSyncInitialized = true;
 
+    const isCloudNode = '{{ config('services.cloud_sync.node_role', 'local') }}' === 'cloud';
     let isAutoSyncing = false;
     let autoSyncCooldown = false;
 
     function triggerSilentSync() {
-        if (isAutoSyncing || autoSyncCooldown) return;
+        if (isCloudNode || isAutoSyncing || autoSyncCooldown) return;
         isAutoSyncing = true;
 
         const allDots = document.querySelectorAll('.cloud-sync-dot');
@@ -66,27 +67,27 @@
             d.className = 'cloud-sync-dot spinner-border spinner-border-sm text-info';
         });
 
-        fetch('{{ route('cloud_sync.manual') }}', {
+        fetch('{{ route('cloud_sync.tick') }}', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
                 'X-CSRF-TOKEN': '{{ csrf_token() }}',
                 'Accept': 'application/json'
             },
-            body: JSON.stringify({ force: true })
+            body: JSON.stringify({})
         })
         .then(res => res.json())
-        .then(data => {
+        .then(() => {
             isAutoSyncing = false;
             autoSyncCooldown = true;
-            // Cooldown de 30s para evitar saturación de peticiones
-            setTimeout(() => { autoSyncCooldown = false; }, 30000);
+            // Cooldown de 25s para evitar saturación de peticiones
+            setTimeout(() => { autoSyncCooldown = false; }, 25000);
             checkSyncStatus();
         })
         .catch(() => {
             isAutoSyncing = false;
             autoSyncCooldown = true;
-            setTimeout(() => { autoSyncCooldown = false; }, 45000);
+            setTimeout(() => { autoSyncCooldown = false; }, 35000);
         });
     }
 
@@ -258,13 +259,17 @@
         });
     });
 
-    document.addEventListener('DOMContentLoaded', checkSyncStatus);
+    document.addEventListener('DOMContentLoaded', () => {
+        checkSyncStatus();
+        if (!isCloudNode) {
+            setTimeout(triggerSilentSync, 3000);
+        }
+    });
     setInterval(checkSyncStatus, 45000);
     setInterval(() => {
-        const isCloudNode = '{{ env('NODE_ROLE', 'local') }}' === 'cloud';
         if (!isCloudNode) {
             triggerSilentSync();
         }
-    }, 90000);
+    }, 45000);
 })();
 </script>

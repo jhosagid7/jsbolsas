@@ -2,6 +2,21 @@
 
 Todos los cambios notables de este proyecto se documentarán en este archivo.
 
+## [2.3.3] - 2026-12-03
+
+### Added
+- **Rediseño de Sincronización Incremental, Push Instantáneo y Puente POS (`jsbolsas` <-> `jspos-sales`)**:
+  - Nuevos endpoints dedicados protegidos con `X-Sync-Token` (`EnsureValidSyncToken`): `POST /api/sync/pos/products` y `GET /api/sync/pos/products?since=...`, manteniendo aislamiento estricto entre ficha técnica/precios de fábrica y precios de venta del POS (soporta `pos_product_id` y `pos_reference_price` solo informativo, excluyendo bobinas internas `BOB-*`).
+  - Push instantáneo no bloqueante (`connectTimeout(3)->timeout(5)`) al crear, editar, actualizar ficha técnica o eliminar productos en fábrica.
+  - Tabla `cloud_sync_states` (`CloudSyncState`) para cursores incrementales persistentes y ciclo automático liviano cada 45s vía `POST /cloud-sync/tick` (sin `force: true` y operando aunque `pending == 0`) más scheduler `everyMinute()`.
+  - Servicio `UpdateService` conectado con middleware `AutoMigrate` para migraciones automáticas al actualizar con "Git Update".
+
+### Fixed
+- Sincronización completa de los 26 campos técnicos de `BagProduct` (incluyendo `production_formula_id` vía `formula_code`, `real_total_weight_kg` raw, márgenes, tiers 1/2/3, metas y bobinas compuestas), importando fórmulas antes que productos y preservando `null` en dimensiones de bobinas.
+- Resolución de conflictos Last-Write-Wins (LWW) por `updated_at` en UTC, anti-ping-pong por comparación real de atributos y tombstones para eliminación de productos sin resurrección.
+- Corrección de columnas en sincronización de `RawMaterial` y preservación de `is_variable_quantity` al editar desde catálogo simple.
+- Eliminación de credenciales/URLs hardcodeadas en `config/services.php`, `.env.example`, `setup.ps1`, `CloudSyncService` y `DatabaseBackupService`.
+
 ## [2.3.0] - 2026-09-07 (Primer Release Oficial - JSBolsas Pro)
 
 ### Added

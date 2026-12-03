@@ -15,6 +15,11 @@ class DatabaseBackupTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        config([
+            'services.cloud_sync.url' => 'https://bolsas.plasticosmyf.com',
+            'services.cloud_sync.token' => 'test_cloud_sync_token_2026',
+            'services.cloud_sync.node_role' => 'local',
+        ]);
         $this->backupDir = str_replace('\\', '/', storage_path('app/backups'));
         if (!is_dir($this->backupDir)) {
             mkdir($this->backupDir, 0755, true);
@@ -133,7 +138,7 @@ class DatabaseBackupTest extends TestCase
 
     public function test_cloud_backup_endpoint_accepts_file_with_valid_token(): void
     {
-        $token = config('services.cloud_sync.token', env('CLOUD_SYNC_TOKEN', 'jsbolsas_secure_sync_token_2026'));
+        $token = config('services.cloud_sync.token');
         $file = \Illuminate\Http\UploadedFile::fake()->create('client_backup.sql.gz', 100, 'application/gzip');
 
         $response = $this->withHeaders([

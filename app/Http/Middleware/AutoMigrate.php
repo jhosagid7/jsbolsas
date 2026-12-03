@@ -16,6 +16,10 @@ class AutoMigrate
      */
     public function handle(Request $request, Closure $next): Response
     {
+        if (app()->runningUnitTests()) {
+            return $next($request);
+        }
+
         // Only run on GET requests to avoid interrupting POST/PUT
         if ($request->isMethod('get')) {
             try {

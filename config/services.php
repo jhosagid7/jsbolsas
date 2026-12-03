@@ -32,9 +32,13 @@ return [
     ],
 
     'cloud_sync' => [
-        'url' => env('CLOUD_SYNC_URL', 'https://bolsas.plasticosmyf.com'),
-        'token' => env('CLOUD_SYNC_TOKEN', 'jsbolsas_secure_sync_token_2026'),
+        'url'       => env('CLOUD_SYNC_URL', ''),
+        'token'     => env('CLOUD_SYNC_TOKEN', ''),
         'node_role' => env('NODE_ROLE', 'local'),
+    ],
+
+    'pos_sync' => [
+        'token' => env('POS_SYNC_TOKEN', ''),
     ],
 
 ];

@@ -26,9 +26,9 @@ class DatabaseBackupService
         }
         @chmod($this->backupDir, 0775);
 
-        $this->nodeRole = env('NODE_ROLE', 'local');
-        $this->cloudUrl = rtrim(config('services.cloud_sync.url', env('CLOUD_SYNC_URL', 'https://bolsas.plasticosmyf.com')), '/');
-        $this->syncToken = config('services.cloud_sync.token', env('CLOUD_SYNC_TOKEN', 'jsbolsas_secure_sync_token_2026'));
+        $this->nodeRole = trim((string) config('services.cloud_sync.node_role', 'local')) ?: 'local';
+        $this->cloudUrl = rtrim((string) config('services.cloud_sync.url', ''), '/');
+        $this->syncToken = trim((string) config('services.cloud_sync.token', ''));
 
         $this->googleDriveFolderId = env('GOOGLE_DRIVE_FOLDER_ID');
         $this->googleDriveLocalPath = env('GOOGLE_DRIVE_LOCAL_PATH');
@@ -399,6 +399,13 @@ class DatabaseBackupService
             return [
                 'success' => false,
                 'message' => "El archivo a enviar no existe: {$filePath}",
+            ];
+        }
+
+        if ($this->cloudUrl === '' || $this->syncToken === '') {
+            return [
+                'success' => false,
+                'message' => 'Sincronización con VPS no configurada (CLOUD_SYNC_URL / CLOUD_SYNC_TOKEN).',
             ];
         }
 

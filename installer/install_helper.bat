@@ -17,8 +17,9 @@ if not exist .env (
 )
 
 :: 2. Asegurar configuraciones clave en .env
-findstr /C:"CLOUD_SYNC_URL" .env >nul || echo CLOUD_SYNC_URL=https://bolsas.plasticosmyf.com>>.env
-findstr /C:"CLOUD_SYNC_TOKEN" .env >nul || echo CLOUD_SYNC_TOKEN=jsbolsas_secure_sync_token_2026>>.env
+findstr /C:"CLOUD_SYNC_URL" .env >nul || echo CLOUD_SYNC_URL=>>.env
+findstr /C:"CLOUD_SYNC_TOKEN" .env >nul || echo CLOUD_SYNC_TOKEN=>>.env
+findstr /C:"POS_SYNC_TOKEN" .env >nul || echo POS_SYNC_TOKEN=>>.env
 findstr /C:"NODE_ROLE" .env >nul || echo NODE_ROLE=local>>.env
 findstr /C:"APP_URL" .env >nul || echo APP_URL=http://jsbolsas.test>>.env
 

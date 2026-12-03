@@ -20,8 +20,10 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
 use App\Services\CloudSyncService;
@@ -970,8 +972,8 @@ class BagFactoryWebController extends Controller
             'width_inch'                  => $isVariable ? null : $request->width_inch,
             'length_inch'                 => $isVariable ? null : $request->length_inch,
             'gauge_caliber'               => $isVariable ? null : $request->gauge_caliber,
-            'real_total_weight_kg'        => $isVariable ? 1.0000 : $request->unit_weight_kg, // Override manual de PESO_R
-            'unit_weight_kg'              => $isVariable ? 1.0000 : $request->unit_weight_kg,
+            'real_total_weight_kg'        => $isVariable ? 1.0000 : (float) ($request->unit_weight_kg ?? 0), // Override manual de PESO_R
+            'unit_weight_kg'              => $isVariable ? 1.0000 : (float) ($request->unit_weight_kg ?? 0),
             'sku'                         => strtoupper($request->sku ?? $product->sku),
             'is_variable_quantity'        => $isVariable,
             'is_composite_rolls'          => $isVariable && $isCompositeRolls,
@@ -989,6 +991,8 @@ class BagFactoryWebController extends Controller
             ->each(function ($prod) {
                 $prod->recalculateLaborAndQuality();
             });
+
+        $this->triggerInstantProductSync($product->fresh());
 
         return back()->with('status', "Ficha técnica, costo de materia prima y precios simulados de '{$product->name}' guardados correctamente.");
     }
@@ -1128,8 +1132,8 @@ class BagFactoryWebController extends Controller
             'width_inch'             => $isVariable ? null : $request->width_inch,
             'length_inch'            => $isVariable ? null : $request->length_inch,
             'gauge_caliber'          => $isVariable ? null : $request->gauge_caliber,
-            'unit_weight_kg'         => $isVariable ? 1.0000 : $request->unit_weight_kg,
-            'real_total_weight_kg'   => $isVariable ? 1.0000 : $request->unit_weight_kg,
+            'unit_weight_kg'         => $isVariable ? 1.0000 : (float) ($request->unit_weight_kg ?? 0),
+            'real_total_weight_kg'   => $isVariable ? 1.0000 : (float) ($request->unit_weight_kg ?? 0),
             'cost'                   => $request->cost ?? 0,
             'price'                  => $request->price ?? 0,
             'target_units_per_shift' => $request->target_units_per_shift ?? 5,
@@ -1139,6 +1143,8 @@ class BagFactoryWebController extends Controller
         ]);
 
         $prod->recalculateAndSavePrices();
+
+        $this->triggerInstantProductSync($prod->fresh());
 
         return back()->with('status', 'Ficha técnica registrada exitosamente.');
     }
@@ -1155,14 +1161,24 @@ class BagFactoryWebController extends Controller
             'is_variable_quantity' => 'nullable|boolean',
         ]);
 
-        $product->update([
-            'name'                 => $request->name,
-            'sku'                  => strtoupper($request->sku),
-            'cost'                 => $request->cost,
-            'price'                => $request->price,
-            'is_variable_quantity' => $request->boolean('is_variable_quantity', false),
-            'is_active'            => $request->boolean('is_active', true),
-        ]);
+        $updatePayload = [
+            'name'  => $request->name,
+            'sku'   => strtoupper($request->sku),
+            'cost'  => $request->cost,
+            'price' => $request->price,
+        ];
+
+        if ($request->has('is_variable_quantity')) {
+            $updatePayload['is_variable_quantity'] = $request->boolean('is_variable_quantity');
+        }
+
+        if ($request->has('is_active')) {
+            $updatePayload['is_active'] = $request->boolean('is_active');
+        }
+
+        $product->update($updatePayload);
+
+        $this->triggerInstantProductSync($product->fresh());
 
         return back()->with('status', 'Producto actualizado.');
     }
@@ -1170,7 +1186,11 @@ class BagFactoryWebController extends Controller
     public function productsDestroy($id)
     {
         $product = BagProduct::findOrFail($id);
+        $sku = strtoupper(trim((string) $product->sku));
         $product->delete();
+
+        $this->triggerInstantProductDeletionSync($sku);
+
         return back()->with('status', 'Producto eliminado.');
     }
 
@@ -3233,14 +3253,52 @@ class BagFactoryWebController extends Controller
 
     /**
      * Dispara una sincronización manual a demanda desde la interfaz de usuario
-     * Nota: En sincronizaciones manuales forzamos la descarga completa para garantizar
-     * que usuarios, contraseñas, catálogo y fórmulas queden 100% actualizados sin sesgos de hora.
      */
     public function cloudSyncManual(Request $request, CloudSyncService $syncService)
     {
-        $force = true;
+        $force = $request->has('force') ? $request->boolean('force') : true;
         $result = $syncService->syncAll($force);
         return response()->json($result);
+    }
+
+    /**
+     * Ciclo automático incremental en segundo plano (liviano, sin force:true) con lock y cooldown
+     */
+    public function cloudSyncTick(CloudSyncService $syncService)
+    {
+        if ($syncService->getNodeRole() === 'cloud' || !CloudSyncService::isEnabled()) {
+            return response()->json([
+                'success' => true,
+                'skipped' => true,
+                'message' => 'Auto-sync incremental omitido en este nodo.',
+            ]);
+        }
+
+        $lastTick = Cache::get('cloud_sync_last_tick_at');
+        if (is_numeric($lastTick) && (time() - (int) $lastTick) < 25) {
+            return response()->json([
+                'success' => true,
+                'skipped' => true,
+                'message' => 'Auto-sync en cooldown.',
+            ]);
+        }
+
+        $lock = Cache::lock('cloud_sync_tick_lock', 25);
+        if (!$lock->get()) {
+            return response()->json([
+                'success' => true,
+                'skipped' => true,
+                'message' => 'Sincronización ya en curso.',
+            ]);
+        }
+
+        try {
+            Cache::put('cloud_sync_last_tick_at', time(), 60);
+            $result = $syncService->syncAll(false);
+            return response()->json($result);
+        } finally {
+            $lock->release();
+        }
     }
 
     /**
@@ -3270,7 +3328,7 @@ class BagFactoryWebController extends Controller
             $outputLogs[] = "   ✓ Respaldo seguro guardado en: " . $backupResult['filename'] . " (" . $backupResult['size_human'] . ")";
 
             // Si es nodo local en planta, asegurar los registros pendientes primero
-            if ($nodeRole === 'local') {
+            if ($nodeRole === 'local' && CloudSyncService::isEnabled()) {
                 $outputLogs[] = "1. Subiendo pesajes y registros pendientes al VPS...";
                 try {
                     $pushResult = $syncService->pushDeltas();
@@ -3307,8 +3365,19 @@ class BagFactoryWebController extends Controller
             Process::path($basePath)->run("{$phpBin} artisan view:cache");
             $outputLogs[] = "   ✓ Caché de vistas y rutas regenerada.";
 
+            // Registrar tarea programada de sincronización en Windows si aplica (best-effort)
+            if (PHP_OS_FAMILY === 'Windows' && $nodeRole === 'local' && !app()->runningUnitTests()) {
+                try {
+                    $taskCmd = "{$phpBin} \"{$basePath}\\artisan\" schedule:run";
+                    @shell_exec("schtasks /create /tn \"JSBolsas_CloudSync\" /tr \"{$taskCmd}\" /sc minute /mo 1 /f 2>nul");
+                    $outputLogs[] = "   ✓ Tarea programada JSBolsas_CloudSync verificada.";
+                } catch (\Throwable $e) {
+                    Log::warning('No se pudo registrar tarea programada JSBolsas_CloudSync: ' . $e->getMessage());
+                }
+            }
+
             // Si es local, descargar datos y catálogos nuevos desde el VPS
-            if ($nodeRole === 'local') {
+            if ($nodeRole === 'local' && CloudSyncService::isEnabled()) {
                 $outputLogs[] = "5. Descargando fórmulas y precios nuevos desde el VPS...";
                 try {
                     $pullResult = $syncService->pullDeltas();
@@ -3539,15 +3608,47 @@ class BagFactoryWebController extends Controller
     }
 
     /**
+     * Dispara push instantáneo no bloqueante para un producto recién creado o modificado
+     */
+    protected function triggerInstantProductSync(BagProduct $product): void
+    {
+        if (!CloudSyncService::isEnabled()) {
+            return;
+        }
+
+        try {
+            app(CloudSyncService::class)->pushSingleProduct($product);
+        } catch (\Throwable $e) {
+            Log::warning('Sincronización instantánea de producto falló (quedará para auto-sync): ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Dispara push instantáneo no bloqueante para tombstone de eliminación de producto
+     */
+    protected function triggerInstantProductDeletionSync(string $sku): void
+    {
+        if (!CloudSyncService::isEnabled()) {
+            return;
+        }
+
+        try {
+            app(CloudSyncService::class)->pushProductDeletion($sku);
+        } catch (\Throwable $e) {
+            Log::warning('Sincronización instantánea de eliminación falló (quedará para auto-sync): ' . $e->getMessage());
+        }
+    }
+
+    /**
      * Dispara una sincronización push en tiempo real hacia el VPS de forma no bloqueante
      */
     protected function triggerAsyncCloudSync(): void
     {
-        if (config('services.cloud_sync.node_role', env('NODE_ROLE', 'local')) === 'local') {
+        if (CloudSyncService::isEnabled()) {
             try {
-                app(\App\Services\CloudSyncService::class)->pushDeltas();
+                app(CloudSyncService::class)->pushDeltas();
             } catch (\Throwable $e) {
-                \Illuminate\Support\Facades\Log::warning('Sincronización en tiempo real no pudo contactar VPS (quedará para auto-sync): ' . $e->getMessage());
+                Log::warning('Sincronización en tiempo real no pudo contactar VPS (quedará para auto-sync): ' . $e->getMessage());
             }
         }
     }

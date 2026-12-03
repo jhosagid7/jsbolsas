@@ -6,10 +6,13 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\Schema;
 
 class BagProduct extends Model
 {
     use HasFactory;
+
+    public static bool $suppressSyncTombstone = false;
 
     protected $table = 'bag_products';
 
@@ -19,6 +22,7 @@ class BagProduct extends Model
         'production_formula_id',
         'sale_unit',
         'sku',
+        'pos_product_id',
         'millar_per_bulto',
         'width_inch',
         'length_inch',
@@ -33,6 +37,7 @@ class BagProduct extends Model
         'price_tier_1',
         'price_tier_2',
         'price_tier_3',
+        'pos_reference_price',
         'target_units_per_shift',
         'target_daily_profit',
         'is_variable_quantity',
@@ -43,6 +48,7 @@ class BagProduct extends Model
 
     protected $casts = [
         'production_formula_id'       => 'integer',
+        'pos_product_id'              => 'integer',
         'millar_per_bulto'            => 'decimal:4',
         'width_inch'                  => 'decimal:2',
         'length_inch'                 => 'decimal:2',
@@ -56,6 +62,7 @@ class BagProduct extends Model
         'price_tier_1'                => 'decimal:4',
         'price_tier_2'                => 'decimal:4',
         'price_tier_3'                => 'decimal:4',
+        'pos_reference_price'         => 'decimal:4',
         'target_units_per_shift'      => 'integer',
         'target_daily_profit'         => 'decimal:4',
         'is_variable_quantity'        => 'boolean',
@@ -68,6 +75,45 @@ class BagProduct extends Model
         'theoretical_weight_kg',
         'real_total_weight_kg',
     ];
+
+    protected static function boot()
+    {
+        parent::boot();
+
+        static::created(function (BagProduct $product) {
+            $sku = strtoupper(trim((string) ($product->sku ?? '')));
+            if ($sku !== '' && Schema::hasTable('cloud_sync_deletions')) {
+                CloudSyncDeletion::where('entity_type', 'product')
+                    ->where('sync_id', $sku)
+                    ->delete();
+            }
+        });
+
+        static::deleted(function (BagProduct $product) {
+            if (static::$suppressSyncTombstone) {
+                return;
+            }
+
+            $sku = strtoupper(trim((string) ($product->sku ?? '')));
+            if ($sku !== '' && Schema::hasTable('cloud_sync_deletions')) {
+                $tombstone = CloudSyncDeletion::firstOrNew([
+                    'entity_type' => 'product',
+                    'sync_id'     => $sku,
+                ]);
+                $tombstone->updated_at = now();
+                $tombstone->save();
+            }
+        });
+    }
+
+    public function isInternalExtrusionBobina(): bool
+    {
+        $upperSku = strtoupper(trim((string) ($this->sku ?? '')));
+        $category = (string) ($this->category ?? '');
+
+        return str_starts_with($upperSku, 'BOB-')
+            || stripos($category, 'Bobina Extrusi') !== false;
+    }
 
     public function formula(): BelongsTo
     {

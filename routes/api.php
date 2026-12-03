@@ -6,6 +6,8 @@ use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BagFactoryApiController;
 use App\Http\Controllers\Api\BagsProductionApiController;
 use App\Http\Controllers\Api\CloudSyncApiController;
+use App\Http\Controllers\Api\PosProductSyncController;
+use App\Http\Middleware\EnsureValidSyncToken;
 
 /*
 |--------------------------------------------------------------------------
@@ -67,3 +69,11 @@ Route::prefix('cloud-sync')->group(function () {
     Route::post('/pull', [CloudSyncApiController::class, 'pull']);
     Route::post('/upload-backup', [CloudSyncApiController::class, 'uploadBackup']);
 });
+
+// Bidirectional Product Identity & Labeling Sync with jspos-sales (Protected by X-Sync-Token)
+Route::prefix('sync/pos')
+    ->middleware(EnsureValidSyncToken::class . ':pos')
+    ->group(function () {
+        Route::post('/products', [PosProductSyncController::class, 'pushProducts']);
+        Route::get('/products', [PosProductSyncController::class, 'pullProducts']);
+    });

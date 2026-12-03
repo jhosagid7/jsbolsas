@@ -130,9 +130,10 @@ Route::middleware('auth')->group(function () {
     Route::post('/operario/bobina/desmontar', [BagFactoryWebController::class, 'operatorUnmountBobina'])->name('operator.unmount_bobina');
     Route::post('/operario/bobina/agotar', [BagFactoryWebController::class, 'operatorMarkBobinaConsumed'])->name('operator.mark_bobina_consumed');
 
-    // Sincronización Nube (Estado y Disparo Manual)
+    // Sincronización Nube (Estado, Disparo Manual y Tick Incremental)
     Route::get('/cloud-sync/status', [BagFactoryWebController::class, 'cloudSyncStatus'])->name('cloud_sync.status');
     Route::post('/cloud-sync/manual', [BagFactoryWebController::class, 'cloudSyncManual'])->name('cloud_sync.manual');
+    Route::post('/cloud-sync/tick', [BagFactoryWebController::class, 'cloudSyncTick'])->name('cloud_sync.tick');
 
     // Actualización del Sistema desde GitHub con 1 Clic (Solo SuperAdmin)
     Route::post('/sistema/actualizar', [BagFactoryWebController::class, 'systemUpdate'])->name('system.update');

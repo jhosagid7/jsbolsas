@@ -13,9 +13,9 @@ class Kernel extends ConsoleKernel
     protected function schedule(Schedule $schedule): void
     {
         // Sincronización automática periódica bidireccional con el VPS en nodos satélites locales
-        if (config('services.cloud_sync.node_role', env('NODE_ROLE', 'local')) === 'local') {
+        if (\App\Services\CloudSyncService::isEnabled()) {
             $schedule->command('cloud:sync --direction=both')
-                ->everyTwoMinutes()
+                ->everyMinute()
                 ->withoutOverlapping()
                 ->runInBackground();
         }

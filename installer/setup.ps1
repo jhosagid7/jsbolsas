@@ -1,4 +1,4 @@
-# PowerShell Post-Installation & Configuration Script for JSBolsas Pro
+﻿# PowerShell Post-Installation & Configuration Script for JSBolsas Pro
 param (
     [string]$ProjectDir = "C:\laragon\www\jsbolsas"
 )
@@ -80,8 +80,9 @@ if (Test-Path $envFile) {
         $content += "`nDEBUGBAR_ENABLED=false`n"
     }
 
-    if ($content -notmatch '(?m)^CLOUD_SYNC_URL=') { $content += "`nCLOUD_SYNC_URL=https://bolsas.plasticosmyf.com`n" }
-    if ($content -notmatch '(?m)^CLOUD_SYNC_TOKEN=') { $content += "`nCLOUD_SYNC_TOKEN=jsbolsas_secure_sync_token_2026`n" }
+    if ($content -notmatch '(?m)^CLOUD_SYNC_URL=') { $content += "`nCLOUD_SYNC_URL=`n" }
+    if ($content -notmatch '(?m)^CLOUD_SYNC_TOKEN=') { $content += "`nCLOUD_SYNC_TOKEN=`n" }
+    if ($content -notmatch '(?m)^POS_SYNC_TOKEN=') { $content += "`nPOS_SYNC_TOKEN=`n" }
     if ($content -notmatch '(?m)^NODE_ROLE=') { $content += "`nNODE_ROLE=local`n" }
 
     Set-Content -Path $envFile -Value $content -NoNewline
@@ -178,6 +179,12 @@ if (Test-Path $phpExe) {
     Start-Process -FilePath $phpExe -ArgumentList "artisan db:seed --force" -WorkingDirectory $ProjectDir -WindowStyle Hidden -Wait
     Start-Process -FilePath $phpExe -ArgumentList "artisan factory:reset-tests --force" -WorkingDirectory $ProjectDir -WindowStyle Hidden -Wait
     Start-Process -FilePath $phpExe -ArgumentList "artisan optimize:clear" -WorkingDirectory $ProjectDir -WindowStyle Hidden -Wait
+
+    # Registrar tarea programada para sincronizacion automatica cada 1 minuto (best-effort)
+    try {
+        $taskCmd = "`"$phpExe`" `"$ProjectDir\artisan`" schedule:run"
+        schtasks /create /tn "JSBolsas_CloudSync" /tr $taskCmd /sc minute /mo 1 /f 2>$null | Out-Null
+    } catch {}
 }
 
 # 8. Configurar inicio automatico y preferencias de Laragon
