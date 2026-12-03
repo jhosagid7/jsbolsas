@@ -28,6 +28,7 @@ use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
 use App\Services\CloudSyncService;
 use App\Services\DatabaseBackupService;
+use App\Services\UpdateService;
 
 class BagFactoryWebController extends Controller
 {
@@ -3356,8 +3357,20 @@ class BagFactoryWebController extends Controller
 
             // Migraciones de Base de Datos
             $outputLogs[] = "3. Aplicando migraciones de base de datos...";
+            $updateService = app(UpdateService::class);
             $migrate = Process::path($basePath)->run("{$phpBin} artisan migrate --force");
-            $outputLogs[] = "   ✓ " . trim($migrate->output());
+            if ($migrate->successful()) {
+                $outputLogs[] = "   ✓ " . trim($migrate->output());
+            } else {
+                $outputLogs[] = "   ⚠️ Migración estándar detenida; aplicando migraciones pendientes de fábrica...";
+                $applied = $updateService->runPendingFactoryMigrations();
+                $outputLogs[] = empty($applied)
+                    ? "   ✓ Todas las migraciones de fábrica ya estaban aplicadas."
+                    : "   ✓ Migraciones aplicadas: " . implode(', ', $applied);
+            }
+            if (!app()->runningUnitTests()) {
+                $updateService->markVersionMigrated();
+            }
 
             // Limpiar y regenerar cachés
             $outputLogs[] = "4. Optimizando cachés del sistema...";

@@ -19,6 +19,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
 class ProductSyncRedesignTest extends TestCase
@@ -706,5 +707,39 @@ class ProductSyncRedesignTest extends TestCase
         $ok = app(UpdateService::class)->runMigrations();
         $this->assertTrue($ok);
         $this->assertFileExists($flagFile);
+    }
+
+    public function test_update_service_falls_back_to_factory_migrations_when_legacy_migration_blocks_full_migrate(): void
+    {
+        $ver = trim((string) File::get(base_path('version.txt')));
+        $flagFile = storage_path('framework/migrated_' . str_replace('.', '_', $ver) . '.log');
+        @unlink($flagFile);
+
+        $sanctumMigration = '2019_12_14_000001_create_personal_access_tokens_table';
+        $targetMigration = '2026_12_03_000001_add_sync_fields_and_state_table';
+
+        $hadSanctumRow = DB::table('migrations')->where('migration', $sanctumMigration)->first();
+
+        try {
+            // Simulate VPS condition: personal_access_tokens table already exists while its migration row is Pending
+            DB::table('migrations')->where('migration', $sanctumMigration)->delete();
+            Schema::dropIfExists('cloud_sync_states');
+            DB::table('migrations')->where('migration', $targetMigration)->delete();
+
+            $ok = app(UpdateService::class)->runMigrations();
+
+            $this->assertTrue($ok);
+            $this->assertTrue(Schema::hasTable('cloud_sync_states'));
+            $this->assertTrue(DB::table('migrations')->where('migration', $targetMigration)->exists());
+            $this->assertFileExists($flagFile);
+        } finally {
+            if ($hadSanctumRow && !DB::table('migrations')->where('migration', $sanctumMigration)->exists()) {
+                DB::table('migrations')->insert([
+                    'migration' => $sanctumMigration,
+                    'batch'     => (int) ($hadSanctumRow->batch ?? 1),
+                ]);
+            }
+            @unlink($flagFile);
+        }
     }
 }
