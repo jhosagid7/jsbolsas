@@ -1350,4 +1350,126 @@ class ProductSyncRedesignTest extends TestCase
 
         Http::assertSentCount(2);
     }
+
+    public function test_pos_push_deactivates_existing_product_without_pos_id_skips_new_deleted_and_reactivates_on_restore(): void
+    {
+        $existing = BagProduct::create([
+            'sku'            => 'B04PULP122030',
+            'name'           => 'BOLSA DE PULPA 20X30 C-12 3 MILLARES',
+            'pos_product_id' => null,
+            'unit_weight_kg' => 3.0,
+            'cost'           => 15.50,
+            'price'          => 25.00,
+            'is_active'      => true,
+        ]);
+
+        $res = $this->postJson('/api/sync/pos/products', [
+            'products' => [
+                [
+                    'id'             => 501,
+                    'pos_product_id' => 501,
+                    'sku'            => 'B04PULP122030',
+                    'name'           => 'BOLSA DE PULPA 20X30 C-12 3 MILLARES',
+                    'is_active'      => false,
+                    'deleted'        => true,
+                ],
+                [
+                    'id'             => 999,
+                    'pos_product_id' => 999,
+                    'sku'            => 'B04OLDDELETED',
+                    'name'           => 'BOLSA ELIMINADA HISTORICA POS',
+                    'is_active'      => false,
+                    'deleted'        => true,
+                ],
+            ],
+        ], ['X-Sync-Token' => $this->posToken]);
+
+        $res->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('updated', 1)
+            ->assertJsonPath('created', 0)
+            ->assertJsonPath('skipped', 1);
+
+        $existing->refresh();
+        $this->assertFalse((bool) $existing->is_active);
+        $this->assertEquals(501, $existing->pos_product_id);
+        $this->assertEquals(15.50, (float) $existing->cost);
+        $this->assertEquals(25.00, (float) $existing->price);
+        $this->assertDatabaseMissing('bag_products', ['sku' => 'B04OLDDELETED']);
+
+        // Restaurar en POS vuelve a activar el registro existente sin duplicarlo
+        $resRestore = $this->postJson('/api/sync/pos/products', [
+            'products' => [
+                [
+                    'id'             => 501,
+                    'pos_product_id' => 501,
+                    'sku'            => 'B04PULP122030',
+                    'name'           => 'BOLSA DE PULPA 20X30 C-12 3 MILLARES',
+                    'is_active'      => true,
+                    'deleted'        => false,
+                ],
+            ],
+        ], ['X-Sync-Token' => $this->posToken]);
+
+        $resRestore->assertStatus(200)
+            ->assertJsonPath('updated', 1)
+            ->assertJsonPath('created', 0);
+
+        $this->assertTrue((bool) $existing->fresh()->is_active);
+    }
+
+    public function test_label_generator_hides_and_blocks_inactive_catalog_products(): void
+    {
+        $user = User::factory()->create(['role' => 'superadmin']);
+        $this->actingAs($user);
+
+        BagProduct::create([
+            'sku'            => 'B042030PULP',
+            'name'           => 'BOLSA DE PULPA 20X30 C-15 (3 MILLARES)',
+            'unit_weight_kg' => 3.0,
+            'cost'           => 20.0,
+            'price'          => 30.0,
+            'is_active'      => true,
+        ]);
+
+        $inactive = BagProduct::create([
+            'sku'            => 'B04PULP122030',
+            'name'           => 'BOLSA DE PULPA 20X30 C-12 3 MILLARES',
+            'unit_weight_kg' => 3.0,
+            'cost'           => 15.0,
+            'price'          => 25.0,
+            'is_active'      => false,
+        ]);
+
+        $indexRes = $this->get('/etiquetas');
+        $indexRes->assertStatus(200)
+            ->assertSee('B042030PULP')
+            ->assertDontSee('B04PULP122030');
+
+        $genRes = $this->post('/etiquetas/generate', [
+            'items' => [
+                [
+                    'type' => 'catalog',
+                    'id'   => $inactive->id,
+                    'qty'  => 1,
+                ],
+            ],
+        ]);
+
+        $genRes->assertRedirect()
+            ->assertSessionHas('error');
+
+        $directUrl = route('labels.pdf.direct', [
+            'data' => base64_encode(json_encode([
+                'items' => [
+                    [
+                        'type' => 'catalog',
+                        'id'   => $inactive->id,
+                        'qty'  => 1,
+                    ],
+                ],
+            ])),
+        ]);
+        $this->get($directUrl)->assertStatus(404);
+    }
 }

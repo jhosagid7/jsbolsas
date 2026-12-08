@@ -33,12 +33,15 @@ class PosProductSyncController extends Controller
             'products.*.pos_reference_price' => 'nullable|numeric',
             'products.*.is_variable_quantity'=> 'nullable|boolean',
             'products.*.is_active'           => 'nullable|boolean',
+            'products.*.deleted'             => 'nullable|boolean',
+            'products.*.deleted_at'          => 'nullable|string',
         ]);
 
         $productsInput = $request->input('products', []);
         $created = 0;
         $updated = 0;
         $unchanged = 0;
+        $skipped = 0;
 
         DB::beginTransaction();
         try {
@@ -82,14 +85,21 @@ class PosProductSyncController extends Controller
                     $hasPosRefPrice = true;
                 }
 
+                $isDeleted = (isset($item['deleted']) && (bool) $item['deleted'])
+                    || (array_key_exists('deleted_at', $item) && trim((string) $item['deleted_at']) !== '');
+                $hasIncomingIsActive = $isDeleted || (array_key_exists('is_active', $item) && $item['is_active'] !== null);
+                $incomingIsActive = $isDeleted
+                    ? false
+                    : ($hasIncomingIsActive ? (bool) $item['is_active'] : null);
+
                 if ($existing) {
                     $updates = [
                         'name'                 => $name,
                         'is_variable_quantity' => array_key_exists('is_variable_quantity', $item)
                             ? (bool) $item['is_variable_quantity']
                             : (bool) $existing->is_variable_quantity,
-                        'is_active'            => array_key_exists('is_active', $item)
-                            ? (bool) $item['is_active']
+                        'is_active'            => $incomingIsActive !== null
+                            ? $incomingIsActive
                             : (bool) $existing->is_active,
                     ];
 
@@ -123,6 +133,11 @@ class PosProductSyncController extends Controller
                     $existing->save();
                     $updated++;
                 } else {
+                    if ($incomingIsActive === false) {
+                        $skipped++;
+                        continue;
+                    }
+
                     if (Schema::hasTable('cloud_sync_deletions')) {
                         CloudSyncDeletion::where('entity_type', 'product')
                             ->where('sync_id', $incomingSku)
@@ -132,9 +147,7 @@ class PosProductSyncController extends Controller
                     $isVariable = array_key_exists('is_variable_quantity', $item)
                         ? (bool) $item['is_variable_quantity']
                         : false;
-                    $isActive = array_key_exists('is_active', $item)
-                        ? (bool) $item['is_active']
-                        : true;
+                    $isActive = $incomingIsActive ?? true;
 
                     BagProduct::create([
                         'sku'                  => $incomingSku,
@@ -166,6 +179,7 @@ class PosProductSyncController extends Controller
                 'created'     => $created,
                 'updated'     => $updated,
                 'unchanged'   => $unchanged,
+                'skipped'     => $skipped,
                 'server_time' => now()->utc()->toIso8601String(),
             ]);
         } catch (\Throwable $e) {

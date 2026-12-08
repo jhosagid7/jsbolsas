@@ -2,6 +2,13 @@
 
 Todos los cambios notables de este proyecto se documentarán en este archivo.
 
+## [2.3.8] - 2026-12-08
+
+### Fixed
+- **Sincronización de productos eliminados en `jspos-sales` y bloqueo en Generador de Etiquetas**:
+  - `PosProductSyncController::pushProducts()` ahora acepta `deleted` y `deleted_at` (además de `is_active: false`): si el producto ya existe en `jsbolsas` (por `sku` o `pos_product_id`), actualiza su `is_active` a `false` preservando precios, costos, fórmulas e historial de producción; si viene eliminado/inactivo y aún no existe en `jsbolsas`, lo omite (`skipped`) para evitar crear registros basura. Si se restaura luego en el POS, vuelve a activarse automáticamente.
+  - `LabelGeneratorController::generate()` y `directPdf()` restringen la selección de catálogo a `BagProduct::where('is_active', true)` para impedir la generación o descarga PDF de etiquetas de productos inactivos.
+
 ## [2.3.7] - 2026-12-03
 
 ### Fixed

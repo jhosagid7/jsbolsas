@@ -103,7 +103,7 @@ class LabelGeneratorController extends Controller
                     }
                 }
             } else {
-                $product = BagProduct::find($id);
+                $product = BagProduct::where('is_active', true)->find($id);
                 if ($product) {
                     $isVariable = (bool)$product->is_variable_quantity;
                     $saleUnit = strtoupper($product->sale_unit ?? 'BULTO');
@@ -553,7 +553,7 @@ class LabelGeneratorController extends Controller
                     }
                 }
             } else {
-                $product = BagProduct::find($id);
+                $product = BagProduct::where('is_active', true)->find($id);
                 if ($product) {
                     $isVariable = (bool)$product->is_variable_quantity;
                     $saleUnit = strtoupper($product->sale_unit ?? 'BULTO');
@@ -872,6 +872,10 @@ class LabelGeneratorController extends Controller
                     }
                 }
             }
+        }
+
+        if (empty($labels)) {
+            abort(404, 'No hay productos activos válidos para generar etiquetas.');
         }
 
         // Registrar auditoría de impresiones
